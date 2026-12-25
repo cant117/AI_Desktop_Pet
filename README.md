@@ -28,11 +28,6 @@
 - 內建大腦看不懂圖片，要用「看螢幕」請另外設定服務。小模型有時會說錯，重要的事請再確認
 - 執行程式是 [llama.cpp](https://github.com/ggml-org/llama.cpp)（MIT），模型是 [Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-4B) 與 [Gemma 4](https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf)（都是 Apache-2.0），從原網站下載，不包含在本程式裡
 
-## 從原始碼啟動
-
-雙擊 `啟動.bat`，或執行 `python pet.py`（會顯示錯誤訊息，方便除錯）。
-換新電腦時先執行 `pip install -r requirements.txt`。
-
 ## 操作
 
 - 拖曳可以移動，單擊會有反應，雙擊打開控制面板，右鍵開選單
@@ -80,6 +75,8 @@ AI 寫完第一句就會開始念，後面的句子邊播邊準備。
 | 麥克風錄音 | Google 語音辨識 |
 | 城市名稱 | Open-Meteo（台灣縣市只傳座標） |
 
+設定、記憶和加密後的金鑰存放在 `%APPDATA%\AI_Desktop_Pet`，刪除該資料夾就會清除。
+
 ## 接入自己的 API
 
 控制面板 →「API 連線」→「新增服務」，選服務商、貼上金鑰、按「取得列表」挑模型、按「測試連線」，
@@ -98,35 +95,8 @@ AI 寫完第一句就會開始念，後面的句子邊播邊準備。
 支援 Cubism 3 以上（有 `.model3.json`）的模型；RAR、7z 請先解壓縮。
 
 匯入後可以改名、調整縮放與位置，並指定每種情緒要用哪個表情或動作。
-情緒會先依檔名自動對應，關鍵字在 `petapp/live2d.py` 的 `MOOD_KEYWORDS`。
-模型檔案存放在 `web/`，刪除角色時會移到資源回收筒。
-內建貓娘是用 `web/catgirl.js` 畫的原創角色，不需要網路，也不能刪除。
-
-## 打包分享
-
-先執行 `pip install pyinstaller`，再執行 `python build.py`，成品在 `dist/AI_Desktop_Pet.zip`。
-裡面不含任何 Live2D 模型、金鑰、設定或記憶。打包版的使用者資料存在 `%APPDATA%\AI_Desktop_Pet`。
-
-## 程式結構
-
-| 檔案 | 內容 |
-| --- | --- |
-| `pet.py` | 執行入口 |
-| `petapp/brain.py` | 角色、對話、專注、作息、簡報的控制中心 |
-| `petapp/state.py`、`bond.py` | 各角色的記憶、日記與好感度 |
-| `petapp/memory.py` | 記憶整理與提醒事項 |
-| `petapp/system.py` | 快捷鍵、閒置偵測、開機啟動 |
-| `petapp/files.py`、`weather.py` | 讀取拖放的檔案、天氣 |
-| `petapp/llm.py` | AI 服務連線、串流、工具呼叫 |
-| `petapp/tools.py` | AI 可以使用的電腦工具 |
-| `petapp/workers.py` | 背景執行緒 |
-| `petapp/pet_window.py` | 桌寵視窗 |
-| `petapp/panel.py` | 控制面板 |
-| `petapp/live2d.py` | Live2D 角色匯入與設定 |
-| `petapp/voice.py`、`tts.py` | 朗讀、語音輸入、雲端配音 |
-| `petapp/config.py` | 設定與金鑰加密 |
-
-測試：`python -m unittest discover tests`
+情緒會先依檔名自動對應。刪除角色時，模型檔案會移到資源回收筒。
+內建貓娘是原創角色，不需要網路，也不能刪除。
 
 ## 授權
 
