@@ -158,6 +158,11 @@ def _need_key(service: dict) -> None:
 
 
 # ----------------- 合成 -----------------
+def supports_speed(service: dict) -> bool:
+  """Fish Audio 的免費模型不能調語速，帶著語速參數會被拒絕（錯誤 400）。"""
+  return not (service["kind"] == "fish" and service["model"].endswith("-free"))
+
+
 def synthesize(service: dict, voice: str, text: str, rate: int) -> bytes:
   """rate 是語速的百分比變化，例如 10 代表快 10%。"""
   _need_key(service)
@@ -168,16 +173,10 @@ def synthesize(service: dict, voice: str, text: str, rate: int) -> bytes:
     return round(max(low, min(high, speed)), 2)
 
   if kind == "fish":
-    audio = _request(
-        service, "POST", "/v1/tts",
-        headers={"model": model},
-        json={
-            "text": text,
-            "reference_id": voice,
-            "format": "mp3",
-            "prosody": {"speed": limit(0.5, 2.0)},
-        },
-    ).content
+    body = {"text": text, "reference_id": voice, "format": "mp3"}
+    if supports_speed(service):
+      body["prosody"] = {"speed": limit(0.5, 2.0)}
+    audio = _request(service, "POST", "/v1/tts", headers={"model": model}, json=body).content
   elif kind == "elevenlabs":
     audio = _request(
         service, "POST", f"/v1/text-to-speech/{quote(voice, safe='')}",

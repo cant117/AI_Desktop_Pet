@@ -46,7 +46,7 @@ class FakeServer:
 
   def __init__(self, *replies):
     self.requests = []
-    replies = list(replies)
+    self.replies = replies = list(replies)
     outer = self
 
     class Handler(BaseHTTPRequestHandler):
@@ -243,6 +243,9 @@ class VoiceTest(unittest.TestCase):
     path, headers, body = server.requests[0]
     self.assertEqual((path, headers["model"], headers["Authorization"]), ("/v1/tts", "m", "Bearer secret"))
     self.assertEqual((body["reference_id"], body["prosody"]["speed"]), (voice, 2.0))
+    server.replies.insert(0, (200, b"mp3"))
+    tts.synthesize({**service, "model": "s3-pro-free"}, voice, "你好", 6)
+    self.assertNotIn("prosody", server.requests[1][2])  # 免費模型帶語速會回傳 400
     found = tts.resolve(service, f"https://fish.audio/zh-CN/m/{voice}/?x=1")
     self.assertEqual((found["voice"], found["name"]), (voice, "貓娘"))
     self.assertIn("原創設計", found["detail"])

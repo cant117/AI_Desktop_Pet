@@ -1174,6 +1174,9 @@ class VoicePage(Page):
       bar.setValue(int(voice[key]))
     self.bars["pitch"].setEnabled("custom" not in voice)
     self.bars["pitch"].setToolTip("" if "custom" not in voice else "雲端配音不支援調整音調")
+    speed = "custom" not in voice or tts.supports_speed(voice["custom"]["service"])
+    self.bars["rate"].setEnabled(speed)
+    self.bars["rate"].setToolTip("" if speed else "免費模型不支援調整語速")
     self._loading = False
 
   def _set(self, key, value):
@@ -1314,7 +1317,7 @@ class VoicePage(Page):
     if renamed:
       self.services.setItemText(self.services.currentIndex(), name)
       self._reload_voices()
-      self.refresh()
+    self.refresh()  # 換模型後，能不能調語速也會改變
 
   def _add_service(self, kind):
     preset = tts.PROVIDERS[kind]

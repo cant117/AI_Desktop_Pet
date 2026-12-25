@@ -43,7 +43,7 @@
 
 | 服務 | 可以貼上什麼 |
 | --- | --- |
-| Fish Audio | 音色頁面網址或 ID。`s3-pro-free` 模型免費，但有合理使用量限制 |
+| Fish Audio | 音色頁面網址或 ID。`s3-pro-free` 模型免費，但有合理使用量限制、不能調語速，回應也較慢 |
 | ElevenLabs | Voice ID，或音色庫的分享網址 |
 | MiniMax | voice_id。中國大陸帳號的 Base URL 改成 `https://api.minimaxi.com` |
 | SiliconFlow | `speech:` 開頭的音色 ID。國際版的 Base URL 改成 `https://api.siliconflow.com/v1` |
