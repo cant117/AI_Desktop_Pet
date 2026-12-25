@@ -3,7 +3,7 @@
 執行：python -m unittest discover tests
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import io
@@ -44,7 +44,8 @@ from petapp.live2d import (
     list_models,
 )
 from petapp.llm import Cancelled, LLMClient, LLMError
-from petapp.memory import ReminderStore, first_due, parse_extracted
+from petapp import diary
+from petapp.memory import ReminderStore, check_changes, first_due, memory_prompt, merge_memory, parse_diary
 from petapp.state import StateStore
 from petapp.text import SentenceSplitter, clean_reply, speakable
 from petapp.tools import TOOLS, ToolRunner, spoken_repeat, wants_action
@@ -475,13 +476,98 @@ class LocalTest(unittest.TestCase):
     self.assertNotIn("custom", config.voice("x"))
 
   def test_memory(self):
-    parsed, today = parse_extracted(
-        '好的 {"habits": ["a","b","c","d","e"], "notes": [], "today": " 聊了貓 "}'
+    text, add, remove = parse_diary(
+        '好的 {"diary": "主人養了貓\n叫布丁", "add": {"profile": ["養了一隻貓叫布丁"], "x": 1}, "remove": ["愛喝咖啡"]}'
     )
-    self.assertEqual(len(parsed["habits"]), 4)
-    self.assertEqual(today, "聊了貓")
-    with self.assertRaises(ValueError):
-      parse_extracted('{"habits": [], "today": "x"}')
+    self.assertIn("布丁", text)
+    memory = {"profile": ["養了一隻貓"], "habits": ["愛喝咖啡", "熬夜"], "games": [], "notes": []}
+    merged = merge_memory(memory, add, remove)
+    self.assertEqual(merged["profile"], ["養了一隻貓叫布丁"])  # 較完整的取代舊的
+    self.assertEqual(merged["habits"], ["熬夜"])
+    self.assertEqual(merge_memory(merged, add, []), merged)  # 不重複
+    many = merge_memory(merged, {"notes": [f"計畫{i}" for i in range(20)]}, [])
+    self.assertEqual(many["notes"][-1], "計畫19")
+    self.assertEqual(len(many["notes"]), 6)
+    broken = '{"diary": "他說\\"好\\"", "add": {"profile": ["a" "b"]}}'
+    self.assertEqual(parse_diary(broken), ('他說"好"', {k: [] for k in merged}, []))
+    for bad in ('{"diary": ""}', "沒有 JSON", '{"diary": ["x"]}'):
+      with self.assertRaises(ValueError):
+        parse_diary(bad)
+
+  def test_diary_keeps_only_what_was_said(self):
+    day = date(2026, 12, 25)
+    turns = [
+        ["2026-12-25T20:00:00", "我生日是三月八號，明天要交報告", "你生日是十二月喔"],
+        ["2026-12-25T20:01:00", "我不喝咖啡了，改喝奶茶", "好"],
+    ]
+    _, add, _ = parse_diary(
+        '{"diary": "x", "add": {"profile": [{"生日": "三月八號"}, "1998年12月16日出生"], '
+        '"habits": "改喝奶茶", "notes": ["明天要交報告", "想去日本旅行"]}}'
+    )
+    text, add, remove = check_changes(turns, day, "明天要交報告", add, ["愛喝咖啡", "養了一隻貓"])
+    self.assertEqual(text, "明天（12月26日）要交報告")
+    self.assertEqual(add["profile"], ["生日：三月八號"])
+    self.assertEqual(add["habits"], ["改喝奶茶"])
+    self.assertEqual(add["notes"], ["明天（12月26日）要交報告"])
+    self.assertEqual(remove, ["愛喝咖啡"])
+    self.assertEqual(check_changes(turns[:1], day, "x", {}, ["愛喝咖啡"])[2], [])
+    memory = merge_memory({}, add, [])
+    self.assertNotIn("已經過了", memory_prompt(memory, date(2026, 12, 26)))
+    self.assertIn("報告（已經過了）", memory_prompt(memory, date(2026, 12, 27)))
+
+  def test_diary_dates(self):
+    today = date(2026, 12, 26)  # 星期六
+    pinned = diary.pin_dates("明天考試", today)
+    self.assertEqual(pinned, "明天（12月27日）考試")
+    self.assertEqual(diary.pin_dates(pinned, today), pinned)
+    self.assertEqual(diary.pin_dates("明天3點", today), "明天（12月27日）3點")
+    self.assertEqual(diary.pin_dates("明天（12 月 27 日）", today), "明天（12月27日）")
+    self.assertEqual(diary.pin_dates("大後天和下週三", today), "大後天（12月29日）和下週三（12月30日）")
+    for text, first, last in (
+        ("昨天聊了什麼", (12, 25), (12, 25)),
+        ("上週五我說了什麼", (12, 18), (12, 18)),
+        ("上週我們聊什麼", (12, 14), (12, 20)),
+        ("三天前", (12, 23), (12, 23)),
+        ("12/20 那天", (12, 20), (12, 20)),
+        ("上個月", (11, 1), (11, 30)),
+    ):
+      self.assertEqual(
+          diary.mentioned_days(text, today), (date(2026, *first), date(2026, *last)), text
+      )
+    self.assertEqual(diary.mentioned_days("12月30日", today)[0], date(2025, 12, 30))
+    for text in ("明天要考試", "你好", "99/99", "1.5 加 2"):
+      self.assertIsNone(diary.mentioned_days(text, today), text)
+
+  def test_diary_recall(self):
+    today = date(2026, 12, 26)
+    journal = {}
+    for day, text in (
+        ("2026-11-02", "主人說家裡的貓咪叫布丁，今年三歲。"),
+        ("2026-12-10", "主人在玩 Minecraft，蓋了一座城堡。"),
+        ("2026-12-18", "主人和小美去看電影，哭得很慘。"),
+        ("2026-12-25", "主人今天很累，明天（12月26日）要交報告。"),
+    ):
+      diary.add_entry(journal, day, "20:00", text)
+    for text, answer in (
+        ("我的貓叫什麼名字？", "布丁"),
+        ("minecraft 好好玩", "城堡"),
+        ("上週五我去幹嘛？", "小美"),
+        ("我今天要做什麼？", "報告"),
+        ("昨天聊了什麼", "報告"),
+    ):
+      self.assertIn(answer, diary.recall(journal, text, today), text)
+    diary.add_entry(journal, "2026-12-10", "20:30", "屋頂用紅色的磚。")
+    self.assertIn("磚", diary.recall(journal, "minecraft 好好玩", today))  # 同一天的下一段
+    self.assertEqual(diary.recall(journal, "你好呀", today), "")
+    self.assertIn("沒有找到", diary.recall(journal, "你記得我的手機型號嗎", today))
+    self.assertIn("沒有找到", diary.recall({}, "昨天聊了什麼", today))
+    self.assertIn("報告", diary.recent(journal, today))
+    self.assertNotIn("布丁", diary.recent(journal, today))
+    for i in range(400):
+      diary.add_entry(journal, "2026-12-26", "21:00", f"第{i}段" + "字" * 20)
+    self.assertLessEqual(len(journal["2026-12-26"]), diary.DAY_CHARS + 400)
+    self.assertTrue(journal["2026-12-26"].endswith("第399段" + "字" * 20))
+    self.assertLess(len(diary.recall(journal, "今天聊了什麼", today)), 900)
 
   def test_state_is_separate_for_each_character(self):
     store = StateStore(self.path("s.json"))
@@ -491,10 +577,14 @@ class LocalTest(unittest.TestCase):
     self.assertEqual(store.get("a")["memory"]["habits"], ["喝茶"])
     self.assertEqual(store.get("b")["memory"]["habits"], [])
     for day in range(1, 10):
-      store.write_journal(store.get("a"), f"2026-01-0{day}", "x")
+      diary.add_entry(store.get("a")["journal"], f"2026-01-0{day}", "12:00", "x")
+    store.get("a")["journal"]["壞掉的日期"] = "x"
+    store.get("a")["pending"] = [["2026-01-09T12:00:00", "嗨", "你好"], "壞掉"]
     store.save()
     again = StateStore(self.path("s.json"))
-    self.assertEqual(sorted(again.get("a")["journal"])[0], "2026-01-03")
+    self.assertEqual(sorted(again.get("a")["journal"])[0], "2026-01-01")  # 日記長期保留
+    self.assertEqual(len(again.get("a")["journal"]), 9)
+    self.assertEqual(len(again.get("a")["pending"]), 1)
     self.assertEqual(again.get("a")["memory"]["habits"], ["喝茶"])
     open(self.path("empty.json"), "w").close()  # 空白檔案不能讓程式壞掉
     store.adopt_legacy_memory("c", self.path("empty.json"))

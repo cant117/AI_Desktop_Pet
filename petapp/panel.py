@@ -3,7 +3,7 @@
 所有設定變更後自動儲存，不需要另外按儲存。
 """
 
-from datetime import datetime
+from datetime import date, datetime
 import json
 import os
 import time
@@ -1835,7 +1835,7 @@ class MemoryPage(Page):
     self.body.addLayout(button_row(restart))
     brain.bond_changed.connect(self._show_bond)
     self.body.addWidget(section("主人印象本"))
-    self.body.addWidget(hint("牠會從對話中自動整理，並在聊天時參考。每行一項，可以直接修改。"))
+    self.body.addWidget(hint("牠寫日記時會順便整理，每次聊天都會參考。每行一項，可以直接修改。"))
     self._edits = {}
     self._loading = False
     self._timer = QTimer(self, singleShot=True, interval=700)
@@ -1843,13 +1843,14 @@ class MemoryPage(Page):
     for field, (label, _) in MEMORY_FIELDS.items():
       self.body.addWidget(section(label))
       edit = QTextEdit(acceptRichText=False)
-      edit.setMinimumHeight(84)
+      edit.setFixedHeight(110)
       edit.textChanged.connect(self._changed)
       self._edits[field] = edit
-      self.body.addWidget(edit, 1)
+      self.body.addWidget(edit)
     forget = QPushButton("全部遺忘")
     forget.clicked.connect(self._forget)
     self.body.addLayout(button_row(forget))
+    self.body.addStretch(1)
     brain.memory_changed.connect(self.refresh)
     brain.character_changed.connect(self._on_character)
     self.refresh()
@@ -1901,10 +1902,130 @@ class MemoryPage(Page):
       self._save()
 
   def _forget(self):
-    answer = QMessageBox.question(self, "全部遺忘", "牠會忘記所有對你的印象和聊過的事，無法復原。確定嗎？")
+    answer = QMessageBox.question(self, "全部遺忘", "牠會忘記所有對你的印象、日記和聊過的事，無法復原。確定嗎？")
     if answer == QMessageBox.StandardButton.Yes:
       self._timer.stop()
       self.brain.forget_all()
+
+
+# ----------------- 日記 -----------------
+class DiaryPage(Page):
+  title = "日記"
+
+  def __init__(self, brain):
+    super().__init__(brain)
+    self.owner = hint("")
+    self.body.addWidget(self.owner)
+    self.body.addWidget(
+        self.checkbox(
+            "讓牠寫日記",
+            self.config["diary_enabled"],
+            self.bind("", "diary_enabled", self.refresh),
+        )
+    )
+    self.body.addWidget(hint("關閉後不會再寫日記和更新印象本，已經寫好的聊天時仍會參考。"))
+    self.query = QLineEdit(placeholderText="搜尋日記，例如：奶茶")
+    self.query.setClearButtonEnabled(True)
+    self.query.textChanged.connect(self._fill)
+    self.body.addWidget(self.query)
+    row = QHBoxLayout()
+    row.setSpacing(12)
+    self.list = QListWidget(objectName="list")
+    self.list.setFixedWidth(180)
+    self.list.currentItemChanged.connect(self._show_day)
+    self.text = QTextEdit(acceptRichText=False)
+    self.text.setMinimumHeight(260)
+    self.text.textChanged.connect(self._edited)
+    row.addWidget(self.list)
+    row.addWidget(self.text, 1)
+    self.body.addLayout(row, 1)
+    self.status = hint("")
+    self.body.addWidget(self.status)
+    self.write = QPushButton("現在寫日記")
+    self.write.clicked.connect(brain.write_diary)
+    self.remove = QPushButton("刪除這一天")
+    self.remove.clicked.connect(self._remove)
+    self.body.addLayout(button_row(self.write, self.remove))
+    self._loading = False
+    brain.diary_changed.connect(self.refresh)
+    brain.memory_changed.connect(self.refresh)
+    brain.character_changed.connect(self._on_character)
+    self.refresh()
+
+  def _day(self) -> str:
+    item = self.list.currentItem()
+    return item.data(Qt.ItemDataRole.UserRole) if item else ""
+
+  def _on_character(self):
+    self.query.clear()
+    self.list.clear()
+    self.refresh()
+
+  def refresh(self):
+    self.owner.setText(
+        f"「{self.brain.character_name}」會把和你聊的事寫成日記，聊天時再翻出相關的部分。可以直接修改。"
+    )
+    count, enabled = self.brain.unwritten, self.config["diary_enabled"]
+    if self.brain.is_writing:
+      text = "正在寫日記..."
+    elif count:
+      text = f"還有 {count} 句話沒寫進日記，聊天停下來後就會寫。"
+    else:
+      text = "聊過的事都寫好了。" if self.brain.journal else "還沒有日記，先跟牠聊聊天吧。"
+    self.status.setText(text)
+    self.write.setEnabled(bool(count) and not self.brain.is_writing and self.config.can_chat())
+    self.write.setVisible(enabled or bool(count))
+    self._fill()
+
+  def _fill(self, _=None):
+    selected, words = self._day(), self.query.text().lower().split()
+    journal = self.brain.journal
+    days = [
+        day
+        for day in sorted(journal, reverse=True)
+        if all(word in f"{day} {journal[day]}".lower() for word in words)
+    ]
+    shown = [self.list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.list.count())]
+    if days != shown:
+      self.list.blockSignals(True)
+      self.list.clear()
+      for day in days:
+        weekday = "一二三四五六日"[date.fromisoformat(day).weekday()]
+        item = QListWidgetItem(f"{day}（{weekday}）")
+        item.setData(Qt.ItemDataRole.UserRole, day)
+        self.list.addItem(item)
+      if days:
+        self.list.setCurrentRow(days.index(selected) if selected in days else 0)
+      self.list.blockSignals(False)
+    self._show_day()
+
+  def _show_day(self, *_):
+    day = self._day()
+    text = self.brain.journal.get(day, "")
+    self.text.setEnabled(bool(day))
+    self.remove.setEnabled(bool(day))
+    if self.text.toPlainText() == text:
+      return  # 正在編輯時不要移動游標
+    cursor = self.text.textCursor().position() if self.text.hasFocus() else 0
+    self._loading = True
+    self.text.setPlainText(text)
+    self._loading = False
+    if cursor:  # 牠只會在最後面加一段，原本的位置不變
+      moved = self.text.textCursor()
+      moved.setPosition(min(cursor, len(text)))
+      self.text.setTextCursor(moved)
+
+  def _edited(self):
+    text = self.text.toPlainText()
+    if not self._loading and self._day() and text.strip():  # 清空不算刪除，避免誤刪
+      self.brain.edit_diary(self._day(), text)
+
+  def _remove(self):
+    day = self._day()
+    answer = QMessageBox.question(self, "刪除日記", f"{day} 的日記會被刪除，無法復原。確定嗎？")
+    if answer == QMessageBox.StandardButton.Yes:
+      self.brain.edit_diary(day, "")
+      self.refresh()
 
 
 # ----------------- 應用程式 -----------------
@@ -2229,6 +2350,7 @@ class ControlPanel(QWidget):
         "focus": FocusPage(brain),
         "activity": ActivityPage(brain),
         "memory": self.memory_page,
+        "diary": DiaryPage(brain),
         "apps": AppsPage(brain),
     }
     layout = QHBoxLayout(self)

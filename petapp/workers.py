@@ -8,7 +8,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from .llm import Cancelled, LLMClient, LLMError
 from .local_ai import install
-from .memory import EXTRACT_SYSTEM, extract_prompt, parse_extracted
+from .memory import diary_prompt, parse_diary
 from .text import MOOD_INSTRUCTION, clean_reply
 from .tools import (
     VISION_SYSTEM,
@@ -124,13 +124,14 @@ class ChatWorker(QThread):
       self.failed.emit(f"發生未預期的錯誤：{type(e).__name__}: {e}")
 
 
-class MemoryWorker(QThread):
-  updated = pyqtSignal(dict, str)
+class DiaryWorker(QThread):
+  written = pyqtSignal(str, dict, list)  # 日記, 新增的印象, 移除的印象
+  failed = pyqtSignal(str)
 
-  def __init__(self, profile, history, memory, today):
+  def __init__(self, profile, *details):
     super().__init__()
     self._client = LLMClient(profile)
-    self._prompt = extract_prompt(memory, history, today)
+    self._system, self._prompt = diary_prompt(*details)
 
   def cancel(self):
     self._client.cancel()
@@ -138,16 +139,16 @@ class MemoryWorker(QThread):
   def run(self):
     try:
       raw = self._client.chat(
-          EXTRACT_SYSTEM,
+          self._system,
           [{"role": "user", "content": self._prompt}],
-          max_tokens=600,
-          temperature=0.2,
+          max_tokens=800,
+          temperature=0.3,
       )
-      self.updated.emit(*parse_extracted(clean_reply(raw)[0]))
+      self.written.emit(*parse_diary(clean_reply(raw)[0]))
     except Cancelled:
       pass
     except (LLMError, ValueError) as e:
-      print(f"[記憶整理略過] {e}")
+      self.failed.emit(str(e))
 
 
 class CompanionWorker(QThread):

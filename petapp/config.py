@@ -132,6 +132,7 @@ DEFAULTS = {
     "reply_tokens": 300,
     "temperature": 0.7,
     "history_turns": 8,
+    "diary_enabled": True,
     "voice": {
         "enabled": True,
         "role": "zh-CN-XiaoyiNeural",

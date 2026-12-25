@@ -7,20 +7,21 @@ import threading
 import uuid
 
 from .config import REMINDER_FILE, read_json, write_json
+from .diary import day_label, is_event, is_grounded, is_over, pin_dates, transcript
 
-MEMORY_FIELDS = {
-    "habits": ("習慣與偏好", 4),
-    "games": ("常玩遊戲與活動", 4),
-    "notes": ("近期備忘與心情", 3),
+MEMORY_FIELDS = {  # 欄位 -> (名稱, 自動整理時最多保留幾項)
+    "profile": ("重要的事", 15),
+    "habits": ("習慣與偏好", 15),
+    "games": ("常玩遊戲與活動", 10),
+    "notes": ("近期備忘與心情", 6),
 }
 
 DEFAULT_MEMORY = {
+    "profile": [],
     "habits": ["喜歡摸小貓的頭", "偶爾熬夜摸魚"],
     "games": [],
     "notes": ["主人目前還沒有告訴我更多秘密喵~"],
 }
-
-EXTRACT_SYSTEM = "你是一個記憶提煉助理，只輸出純 JSON。"
 
 
 def clean_memory(data) -> dict:
@@ -35,12 +36,18 @@ def clean_memory(data) -> dict:
   return result
 
 
-def memory_prompt(data: dict) -> str:
+def memory_prompt(data: dict, today: date = None) -> str:
+  if today:
+    data = {**data, "notes": [
+        f"{note}（已經過了）" if is_over(note, today) else note for note in data.get("notes", [])
+    ]}
+
   def join(field, separator, fallback):
     return separator.join(data.get(field, [])) or fallback
 
   return (
       "【對主人的長期印象與記憶本】：\n"
+      f"- 關於主人：{join('profile', '；', '尚不明確')}\n"
       f"- 主人的習慣偏好：{join('habits', '、', '尚不明確')}\n"
       f"- 常玩遊戲與活動：{join('games', '、', '尚無常玩遊戲記錄')}\n"
       f"- 近期互動與心情備忘：{join('notes', '；', '暫無特殊備忘')}\n"
@@ -48,33 +55,99 @@ def memory_prompt(data: dict) -> str:
   )
 
 
-def extract_prompt(memory: dict, history: list, today: str = "") -> str:
+def diary_prompt(name: str, persona: str, memory: dict, turns: list, day: date) -> tuple:
+  """回傳 (系統提示, 訊息)，請角色把這段對話寫成日記並更新印象。"""
+  weekday = "一二三四五六日"[day.weekday()]
   return (
-      f"現有主人記憶資料庫：\n{json.dumps(memory, ensure_ascii=False)}\n\n"
-      f"今天稍早的摘要：{today or '（還沒有）'}\n\n"
-      f"最近的對話與活動紀錄：\n{json.dumps(history, ensure_ascii=False)}\n\n"
-      "請根據上述紀錄，更新對主人的印象記憶。提取重點，保持精煉，"
-      "仍然正確的舊記憶要保留。系統事件不是主人說的話，不要當成主人的喜好。\n"
-      "today 請用一兩句話總結今天和主人聊過的事，要合併稍早的摘要。\n"
-      "請僅以標準 JSON 格式回傳，格式如下：\n"
-      '{"habits": ["最多4項"], "games": ["最多4項"], "notes": ["最多3項"], "today": "摘要"}'
+      f"你是「{name}」，正在寫自己的日記。你的個性：\n{persona[:400]}\n\n只輸出 JSON，不要輸出其他文字。",
+      f"今天是 {day_label(day)}（星期{weekday}）。\n\n"
+      f"你目前記得的事：\n{json.dumps(memory, ensure_ascii=False)}\n\n"
+      f"接下來發生的事：\n{transcript(turns, day)}\n\n"
+      "請整理成 JSON：\n"
+      "diary：用「我」的口吻寫 1～4 句日記，稱呼對方「主人」。主人說的具體內容都要寫清楚，"
+      "例如名字、日期、地點、數字、作品和心情，日期照括號裡的寫。只寫真的發生過的事，"
+      "你自己說的話可能有錯，不要當成主人的事。\n"
+      "add：主人親口說的新資訊，每項一句短句，只放以後還用得到的，沒有就留空。"
+      "profile 放名字、生日、家人、寵物、工作或學校；habits 放喜歡、討厭和習慣；"
+      "games 放常玩的遊戲和活動；notes 放近期的計畫和煩惱。\n"
+      "remove：目前記得的事裡，被主人更正而不再正確的項目，原文照抄，沒有就留空。\n"
+      '格式：{"diary": "", "add": {"profile": [], "habits": [], "games": [], "notes": []}, "remove": []}',
   )
 
 
-def parse_extracted(raw: str) -> tuple:
-  """回傳 (記憶, 今日摘要)。"""
+def parse_diary(raw: str) -> tuple:
+  """回傳 (日記, 新增的印象, 要移除的印象)。"""
   match = re.search(r"\{[\s\S]*\}", raw)
-  if not match:
-    raise ValueError("模型沒有回傳 JSON")
-  loaded = json.loads(match.group(0))
-  data = clean_memory(loaded)
-  if not any(data.values()):
-    raise ValueError("模型回傳了空的記憶")  # 不要讓一次壞回覆洗掉整本記憶
-  today = loaded.get("today")
+  try:
+    loaded = json.loads(match[0] if match else "", strict=False)
+  except ValueError:
+    # 小模型偶爾會把後面的格式寫壞，至少把日記本文救回來
+    text = re.search(r'"diary"\s*:\s*"((?:[^"\\]|\\.)*)"', raw)
+    if not text:
+      raise ValueError("模型沒有照格式回覆") from None
+    loaded = {"diary": re.sub(r"\\(.)", lambda m: "\n" if m[1] == "n" else m[1], text[1])}
+  diary = loaded.get("diary")
+  if not isinstance(diary, str) or not diary.strip():
+    raise ValueError("模型沒有寫出日記")
+  add = loaded.get("add")
+  add = {k: _flat(v) for k, v in add.items()} if isinstance(add, dict) else {}
+  remove = loaded.get("remove")
   return (
-      {k: v[: MEMORY_FIELDS[k][1]] for k, v in data.items()},
-      today.strip() if isinstance(today, str) else "",
+      diary.strip()[:800],
+      clean_memory(add),
+      [str(x).strip() for x in remove] if isinstance(remove, list) else [],
   )
+
+
+def _flat(items) -> list:
+  """小模型有時會把 ["喜歡奶茶"] 寫成 [{"喜歡": "奶茶"}] 或 "喜歡奶茶"。"""
+  if isinstance(items, str):
+    return [items]
+  if isinstance(items, dict):
+    return [f"{k}：{v}" for k, v in items.items() if isinstance(v, (str, int)) and str(v)]
+  if isinstance(items, list):
+    return [text for item in items for text in (_flat(item) if isinstance(item, (str, dict)) else [])]
+  return []
+
+
+_CORRECTION = re.compile(r"不是|不再|不用|其實|搞錯|記錯|更正|改成|改了|換成|沒有再|戒|取消|不.{1,6}了|分手|離職|搬")
+
+
+def check_changes(turns: list, day: date, diary: str, add: dict, remove: list) -> tuple:
+  """小模型會編造或亂刪，只留下主人真的說過的，並補上日期。"""
+  said = "\n".join(pin_dates(text, day) for _, text, _ in turns if not is_event(text))
+  add = {
+      field: [pin_dates(item, day) for item in items if is_grounded(item, said)]
+      for field, items in add.items()
+  }
+  if _CORRECTION.search(said):
+    remove = [item for item in remove if is_grounded(item, said)]
+  else:
+    remove = []
+  return pin_dates(diary, day), add, remove
+
+
+def merge_memory(memory: dict, add: dict, remove: list) -> dict:
+  """只增減有變動的項目，模型漏寫舊記憶時才不會弄丟。"""
+  known = {_plain(item) for items in memory.values() for item in items}
+  result = {}
+  for field, (_, limit) in MEMORY_FIELDS.items():
+    items = [item for item in memory.get(field, []) if item not in remove]
+    for new in add.get(field, []):
+      plain = _plain(new)
+      if not plain or plain in known:
+        continue
+      known.add(plain)
+      # 「喜歡奶茶」之後說「喜歡奶茶，半糖」，留比較完整的那一項
+      items = [item for item in items if _plain(item) not in plain] + [new[:80]]
+    # 使用者自己寫的可能超過上限，只有新增時才捨棄最舊的
+    keep = max(limit, len(memory.get(field, [])))
+    result[field] = items[-keep:]
+  return result
+
+
+def _plain(text: str) -> str:
+  return re.sub(r"[\W_]|主人|喵", "", text).lower()
 
 
 # ----------------- 提醒事項 -----------------

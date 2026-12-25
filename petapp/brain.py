@@ -6,17 +6,20 @@
 from datetime import date, datetime, timedelta
 from functools import partial as bind
 import random
+import time
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from .bond import Bond, new_bond
 from . import local_ai
 from .config import CUSTOM_VOICE, DEFAULTS, TUNING, Config, new_id, new_profile
+from . import diary
+from .diary import logical_day as _logical_day
 from .files import Attachment
 from .live2d import list_characters
 from .llm import LLMClient
 from .local_ai import is_builtin
-from .memory import ReminderStore, memory_prompt
+from .memory import ReminderStore, check_changes, memory_prompt, merge_memory
 from .state import StateStore
 from .system import idle_seconds
 from .tools import TOOL_NOTE, TOOL_RULE, ToolRunner, wants_action
@@ -26,15 +29,16 @@ from .workers import (
     BrainDownload,
     ChatWorker,
     CompanionWorker,
-    MemoryWorker,
+    DiaryWorker,
     TaskWorker,
     build_system,
     now_text,
 )
 
-MEMORY_UPDATE_INTERVAL = 4  # 每幾輪對話自動整理一次印象本
+# 寫日記的時機：(至少幾輪對話, 安靜幾秒)。等對話停下來才寫，不會拖慢下一句回覆
+DIARY_MOMENTS = ((10, 0), (4, 20), (1, 120))
+DIARY_RETRY_SECONDS = 300
 FILE_REPLY_TOKENS = 1200  # 摘要或翻譯檔案需要比閒聊更長的回覆
-DAY_STARTS_AT = 5  # 凌晨五點前都算前一天
 
 # 動作 -> (提示詞, 泡泡提示, 立即表情)
 ACTIONS = {
@@ -80,17 +84,13 @@ BEDTIME_LINES = [
 ]
 
 
-def _logical_day(now: datetime) -> date:
-  return (now - timedelta(hours=DAY_STARTS_AT)).date()
-
-
 def is_bedtime(now: datetime, bedtime: str) -> bool:
   """從就寢時間到隔天凌晨五點之間。"""
   try:
     hour, minute = (int(x) for x in bedtime.split(":"))
   except ValueError:
     return False
-  start = DAY_STARTS_AT * 60
+  start = diary.DAY_STARTS_AT * 60
   current = (now.hour * 60 + now.minute - start) % 1440
   return current >= (hour * 60 + minute - start) % 1440
 
@@ -142,6 +142,7 @@ class Brain(QObject):
   companion_changed = pyqtSignal(bool)
   listening_changed = pyqtSignal(bool)
   memory_changed = pyqtSignal()
+  diary_changed = pyqtSignal()
   bond_changed = pyqtSignal()
   character_changed = pyqtSignal()
   appearance_changed = pyqtSignal()
@@ -166,10 +167,10 @@ class Brain(QObject):
     self.states = states or StateStore()
     self.idle_seconds = idle_seconds
     self._histories = {}
-    self._turns = 0
+    self._last_turn = self._diary_retry = 0.0
     self._alive = set()
     self._chat = None
-    self._memory_worker = None
+    self._diary_worker = None
     self._companion = None
     self._listener = None
     self._weather_task = None
@@ -251,6 +252,10 @@ class Brain(QObject):
     return self.state["memory"]
 
   @property
+  def journal(self) -> dict:
+    return self.state["journal"]
+
+  @property
   def character_name(self) -> str:
     name = self.config.character(self.folder).get("name")
     return name or list_characters().get(self.folder, self.folder)
@@ -266,7 +271,6 @@ class Brain(QObject):
     if self.companion_on:
       self._stop_companion()
     self.folder = self.config["appearance"]["model"] = folder
-    self._turns = 0
     self._load_state()
     self.bond.settle()
     self.save_soon()
@@ -313,9 +317,11 @@ class Brain(QObject):
 
   # ----------------- 對話 -----------------
   def _system_prompt(self, tools: bool = True) -> str:
+    today = _logical_day(datetime.now())
     return build_system(
         self.config.persona(self.folder),
-        memory_prompt(self.memory),
+        memory_prompt(self.memory, today),
+        diary.recent(self.journal, today),
         self.bond.prompt() if self.config["bond_enabled"] else "",
         TOOL_RULE if tools else "",
         # 內建大腦的時間寫在訊息裡：開頭的提示不變，就不用每分鐘重讀一次
@@ -329,7 +335,8 @@ class Brain(QObject):
       self.restart_idle_timer()
       self._react("chat")
       note = TOOL_NOTE if wants_action(text) else ""
-      self._ask(text + note, "思考中...", remember=text)
+      found = diary.recall(self.journal, text, _logical_day(datetime.now()))
+      self._ask(found + text + note, "思考中...", remember=text)
 
   def send_file(self, attachment: Attachment, request: str) -> None:
     vision = self.config.vision_profile()
@@ -384,7 +391,25 @@ class Brain(QObject):
     can_look = bool(
         self.config["idle_chat"]["allow_screen"] and self.config.vision_profile()
     )
-    self._ask(*random.choice(_idle_events(can_look)))
+    events = _idle_events(can_look)
+    memory = self._old_memory()
+    if memory:
+      events.append(memory)
+    self._ask(*random.choice(events))
+
+  def _old_memory(self):
+    """隨機翻到以前的一段日記，拿來當閒聊的話題。"""
+    today = _logical_day(datetime.now()).isoformat()
+    days = [day for day in self.journal if day < today]
+    if not days:
+      return None
+    day = random.choice(days)
+    part = random.choice([p for p in self.journal[day].split("\n") if p.strip()])
+    return (
+        f"（系統事件：你翻到自己 {day} 的日記，上面寫著：「{part[:300]}」"
+        "請依照你的人設，自然地跟主人提起這件事，2句以內，沒寫到的不要編造。）",
+        "（翻著以前的日記...）",
+    )
 
   def _on_idle(self) -> None:
     # 沒設定 AI、專注中或主人不在時，不要主動打擾
@@ -569,34 +594,82 @@ class Brain(QObject):
         {"role": "assistant", "content": reply},
     ]
     del self.history[: -2 * max(1, self.config["history_turns"])]
-    self._turns += 1
-    if self._turns >= MEMORY_UPDATE_INTERVAL and not self._memory_worker:
-      self._turns = 0
-      day = _logical_day(datetime.now()).isoformat()
-      worker = MemoryWorker(
-          self.config.chat_profile(),
-          self.history,
-          self.memory,
-          self.state["journal"].get(day, ""),
-      )
-      self._memory_worker = worker
-      worker.updated.connect(
-          bind(self._on_memory_extracted, self.state, self.memory, day)
-      )
-      worker.finished.connect(self._on_memory_done)
-      self.launch(worker)
+    if self.config["diary_enabled"]:
+      now = datetime.now().isoformat(timespec="seconds")
+      self.state["pending"].append([now, prompt[:600], reply[:600]])
+      del self.state["pending"][: -diary.PENDING_TURNS]
+      self._last_turn = time.monotonic()
+      self.save_soon()  # 還沒寫的對話也要存檔，關掉桌寵才不會忘記
+      self.diary_changed.emit()
 
-  def _on_memory_extracted(self, state, base, day, memory: dict, today: str) -> None:
-    if today:
-      self.states.write_journal(state, day, today)
-    if state["memory"] is base:  # 整理期間使用者手動改過就以使用者為準
-      state["memory"] = memory
+  # ----------------- 日記 -----------------
+  @property
+  def unwritten(self) -> int:
+    """主人說過、但還沒寫進日記的話有幾句。"""
+    return sum(not diary.is_event(said) for _, said, _ in self.state["pending"])
+
+  @property
+  def is_writing(self) -> bool:
+    return self._diary_worker is not None
+
+  def _check_diary(self) -> None:
+    now = time.monotonic()
+    quiet = now - self._last_turn
+    if (
+        self.config["diary_enabled"]
+        and now >= self._diary_retry
+        and not self.is_thinking
+        and any(self.unwritten >= turns and quiet >= wait for turns, wait in DIARY_MOMENTS)
+    ):
+      self.write_diary()
+
+  def write_diary(self) -> None:
+    profile = self.config.chat_profile()
+    if self._diary_worker or not self.unwritten or not self.config.can_chat():
+      return
+    # 一次只寫一天，昨天沒寫完的不會混進今天
+    days = [_logical_day(datetime.fromisoformat(turn[0])) for turn in self.state["pending"]]
+    turns = [turn for turn, day in zip(self.state["pending"], days) if day == days[0]]
+    worker = self._diary_worker = DiaryWorker(
+        profile,
+        self.character_name,
+        self.config.persona(self.folder),
+        self.memory,
+        turns,
+        days[0],
+    )
+    worker.written.connect(bind(self._on_diary, self.state, turns, days[0].isoformat()))
+    worker.failed.connect(self._on_diary_failed)
+    worker.finished.connect(self._on_diary_done)
+    self.launch(worker)
+    self.diary_changed.emit()
+
+  def _on_diary(self, state, turns, day, text: str, add: dict, remove: list) -> None:
+    if state["pending"][: len(turns)] != turns:
+      return  # 寫的時候主人已經要求忘記
+    del state["pending"][: len(turns)]
+    text, add, remove = check_changes(turns, date.fromisoformat(day), text, add, remove)
+    diary.add_entry(state["journal"], day, turns[-1][0][11:16], text)
+    state["memory"] = merge_memory(state["memory"], add, remove)
     self.save_soon()
-    if state is self.state:  # 整理完時可能已經換成別的角色
+    if state is self.state:  # 寫完時可能已經換成別的角色
       self.memory_changed.emit()
 
-  def _on_memory_done(self) -> None:
-    self._memory_worker = None
+  def _on_diary_failed(self, message: str) -> None:
+    print(f"[日記稍後再寫] {message}")
+    self._diary_retry = time.monotonic() + DIARY_RETRY_SECONDS
+
+  def _on_diary_done(self) -> None:
+    self._diary_worker = None
+    self.diary_changed.emit()
+
+  def edit_diary(self, day: str, text: str) -> None:
+    """text 是空的就刪除那一天。"""
+    if text.strip():
+      self.journal[day] = text
+    else:
+      self.journal.pop(day, None)
+    self.save_soon()
 
   def set_memory(self, memory: dict) -> None:
     self.state["memory"] = memory
@@ -604,12 +677,16 @@ class Brain(QObject):
     self.memory_changed.emit()
 
   def forget_all(self) -> None:
-    self.state["journal"].clear()
+    self.journal.clear()
+    self.state["pending"].clear()
+    self.history.clear()
     self.set_memory({field: [] for field in self.memory})
 
   def clear_history(self) -> None:
     self.history.clear()
-    self._turns = 0
+    self.state["pending"].clear()
+    self.save_soon()
+    self.diary_changed.emit()
     self.notice.emit("剛才聊的事情我都忘了，重新開始吧")
 
   # ----------------- 語音輸入 -----------------
@@ -653,7 +730,7 @@ class Brain(QObject):
         chat,
         vision,
         self.config.persona(self.folder),
-        memory_prompt(self.memory),
+        memory_prompt(self.memory, _logical_day(datetime.now())),
         self.config["companion_seconds"],
     )
     worker.commentary.connect(bind(self._on_commentary, worker))
@@ -730,6 +807,7 @@ class Brain(QObject):
 
   # ----------------- 作息 -----------------
   def check_presence(self) -> None:
+    self._check_diary()
     presence, idle = self.config["presence"], self.idle_seconds()
     away = presence["enabled"] and idle >= presence["away_minutes"] * 60
     if away and not self.sleeping and not self.is_thinking:
@@ -796,15 +874,14 @@ class Brain(QObject):
 
   def _on_weather(self, weather: str) -> None:
     now = datetime.now()
-    yesterday = (_logical_day(now) - timedelta(days=1)).isoformat()
+    today = _logical_day(now).isoformat()
+    last = max((day for day in self.journal if day < today), default="")
     reminders = "；".join(f"{i['due'][11:16]} {i['text']}" for i in self.reminders.today())
     facts = [
         f"今天日期：{now:%m月%d日}",
         f"天氣：{weather}" if weather else "",
         f"今天的提醒：{reminders or '沒有'}",
-        f"昨天聊過的事：{self.state['journal'].get(yesterday, '')}"
-        if self.state["journal"].get(yesterday)
-        else "",
+        f"上次的日記（{last}）：{self.journal[last][-500:]}" if last else "",
     ]
     self._ask(
         "（系統事件：這是今天第一次見到主人。請依照你的人設打招呼，並用 4 句以內自然地說完以下資訊，"

@@ -1,12 +1,18 @@
 """每個角色各自的記憶、關係與日記。"""
 
+from datetime import date
 import os
 
 from .bond import new_bond
 from .config import MEMORY_FILE, STATE_FILE, read_json, write_json
 from .memory import DEFAULT_MEMORY, clean_memory
 
-JOURNAL_DAYS = 7
+
+def _is_day(text: str) -> bool:
+  try:
+    return date.fromisoformat(text).isoformat() == text
+  except ValueError:
+    return False
 
 
 class StateStore:
@@ -28,8 +34,18 @@ class StateStore:
       state["memory"] = {field: [] for field in DEFAULT_MEMORY}
     if not isinstance(state.get("bond"), dict):
       state["bond"] = new_bond()
-    if not isinstance(state.get("journal"), dict):
-      state["journal"] = {}
+    journal = state.get("journal")
+    state["journal"] = {
+        day: text
+        for day, text in (journal if isinstance(journal, dict) else {}).items()
+        if isinstance(text, str) and _is_day(day)
+    }
+    pending = state.get("pending")  # 還沒寫進日記的對話：[時間, 主人說的, 角色說的]
+    state["pending"] = [
+        turn
+        for turn in (pending if isinstance(pending, list) else [])
+        if isinstance(turn, list) and len(turn) == 3 and all(isinstance(x, str) for x in turn)
+    ]
     return state
 
   def adopt_legacy_memory(self, folder: str, path: str = MEMORY_FILE) -> None:
@@ -41,12 +57,6 @@ class StateStore:
     except ValueError:  # 舊版遇到空白檔案時，用的是這份預設記憶
       memory = {field: list(items) for field, items in DEFAULT_MEMORY.items()}
     self._data[folder] = {"memory": memory}
-
-  def write_journal(self, state: dict, day: str, text: str) -> None:
-    journal = state["journal"]
-    journal[day] = text[:300]
-    for old in sorted(journal)[:-JOURNAL_DAYS]:
-      del journal[old]
 
   def forget(self, folder: str) -> None:
     self._data.pop(folder, None)
