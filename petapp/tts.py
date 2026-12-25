@@ -158,6 +158,11 @@ def _need_key(service: dict) -> None:
 
 
 # ----------------- 合成 -----------------
+def parallel_limit(service: dict) -> int:
+  """同時合成幾句。Fish Audio 免費帳號可以同時 5 個請求，其他服務保守一點。"""
+  return 4 if service["kind"] == "fish" else 2
+
+
 def supports_speed(service: dict) -> bool:
   """Fish Audio 的免費模型不能調語速，帶著語速參數會被拒絕（錯誤 400）。"""
   return not (service["kind"] == "fish" and service["model"].endswith("-free"))

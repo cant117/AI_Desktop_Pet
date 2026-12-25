@@ -3,17 +3,21 @@
 from array import array
 from collections import OrderedDict
 import io
+import queue
 import threading
+import time
 
 import edge_tts
 from PyQt6.QtCore import QThread, pyqtSignal
 import pygame
 import speech_recognition as sr
 
-from .text import speakable
-from .tts import TTSError, download_sample, synthesize
+from .text import SentenceSplitter, speakable
+from .tts import TTSError, download_sample, parallel_limit, synthesize
 
-MAX_SPOKEN = 220  # 太長的回覆念出來會很久，只念短的
+MAX_SPOKEN = 220  # 太長的回覆念出來會很久，只念前面
+TOO_LONG = "後面有點長，我整理在聊天頁裡了。"
+TAIL_MS = 180  # 每句結尾保留的停頓
 
 VOICES = {
     "zh-CN-XiaoyiNeural": "曉伊（活潑女聲）",
@@ -43,10 +47,77 @@ def mouth_envelope(raw: bytes, frequency: int, channels: int) -> list:
   return [round(min(1.0, level / peak * 1.1), 2) for level in levels]
 
 
-class SpeechPlayer(QThread):
-  """單一常駐執行緒。新的一句會取代正在念的那句，不會重疊也不會搶檔案。"""
+class Line:
+  """要念的一段話。句子會先在背景合成，前一句播完就能接著播。"""
 
-  started_speaking = pyqtSignal(list)
+  def __init__(self, make, workers: int):
+    self.cancelled = False
+    self.ready = queue.Queue()  # 依播放順序排列，None 代表結束
+    self._make = make
+    self._limit = workers
+    self._todo = queue.Queue()
+    self._workers = 0
+    self._splitter = SentenceSplitter()
+    self._length = 0
+    self._ended = False
+
+  def feed(self, text: str, final: bool = False) -> None:
+    """text 是到目前為止的完整文字，final 代表已經寫完。"""
+    if self.cancelled or self._ended:
+      return
+    for sentence in self._splitter.feed(text, final):
+      if self._length <= MAX_SPOKEN:
+        self._length += len(sentence)
+        self.add(sentence if self._length <= MAX_SPOKEN else TOO_LONG)
+    if final:
+      self.end()
+
+  def add(self, item: str) -> None:
+    clip = Clip(item)
+    self.ready.put(clip)
+    self._todo.put(clip)
+    if self._workers < self._limit:
+      self._workers += 1
+      # daemon：關閉桌寵時不必等網路回應
+      threading.Thread(target=self._work, daemon=True).start()
+
+  def end(self) -> None:
+    if not self._ended:
+      self._ended = True
+      self.ready.put(None)
+      for _ in range(self._workers):
+        self._todo.put(None)
+
+  def cancel(self) -> None:
+    self.cancelled = True
+    self.end()
+
+  def _work(self) -> None:
+    while clip := self._todo.get():
+      if not self.cancelled:
+        try:
+          clip.audio, clip.warning = self._make(clip.item)
+        except TTSError as e:
+          clip.error = str(e)
+        except Exception as e:  # 朗讀失敗不能影響聊天
+          clip.error = f"語音朗讀失敗：{e}"
+      clip.done.set()
+
+
+class Clip:
+
+  def __init__(self, item: str):
+    self.item = item
+    self.done = threading.Event()
+    self.audio = b""
+    self.warning = ""
+    self.error = ""
+
+
+class SpeechPlayer(QThread):
+  """單一常駐執行緒。新的一段話會取代正在念的那段，不會重疊。"""
+
+  started_speaking = pyqtSignal(list)  # 每一句開始時送出嘴型
   finished_speaking = pyqtSignal()
   failed = pyqtSignal(str)
   fell_back = pyqtSignal(str)  # 雲端配音失敗，已改用微軟語音
@@ -55,36 +126,42 @@ class SpeechPlayer(QThread):
     super().__init__()
     self._wake = threading.Event()
     self._lock = threading.Lock()
-    self._pending = None
-    self._generation = 0
+    self._line = None
     self._closing = False
     self._cache = OrderedDict()
     self.busy = False
 
-  def say(self, text: str, voice: dict, fallback: bool = True) -> None:
-    """fallback：雲端配音失敗時改用微軟語音，試聽時則直接回報錯誤。"""
-    text = speakable(text)
-    if not text:
-      return
-    if len(text) > MAX_SPOKEN:
-      text = "內容有點長，我整理在聊天頁裡了，請慢慢看。"
+  def begin(self, voice: dict, fallback: bool = True) -> Line:
+    """開始一段可以邊寫邊念的話。fallback：雲端配音失敗時改用微軟語音。"""
     voice = dict(voice)
-    self._queue(lambda: self._make(text, voice, fallback), voice["volume"])
+    custom = voice.get("custom")
+    workers = parallel_limit(custom["service"]) if custom else 2
+    return self._start(Line(lambda text: self._make(text, voice, fallback), workers), voice["volume"])
+
+  def say(self, text: str, voice: dict, fallback: bool = True) -> None:
+    if speakable(text):
+      self.begin(voice, fallback).feed(text, final=True)
 
   def play_sample(self, url: str, volume: int) -> None:
-    self._queue(lambda: download_sample(url), volume)
+    line = self._start(Line(lambda link: (download_sample(link), ""), 1), volume)
+    line.add(url)
+    line.end()
 
-  def _queue(self, load, volume: int) -> None:
+  def _start(self, line: Line, volume: int) -> Line:
+    line.volume = volume
     with self._lock:
-      self._generation += 1
-      self._pending = (load, volume, self._generation)
+      previous, self._line = self._line, line
       self.busy = True
+    if previous:
+      previous.cancel()
     self._wake.set()
+    return line
 
   def stop_speaking(self) -> None:
     with self._lock:
-      self._generation += 1
-      self._pending = None
+      line, self._line = self._line, None
+    if line:
+      line.cancel()
 
   def close(self) -> None:
     self._closing = True
@@ -92,75 +169,89 @@ class SpeechPlayer(QThread):
     self._wake.set()
     self.wait(5000)
 
-  def _is_current(self, generation: int) -> bool:
-    return generation == self._generation and not self._closing
-
   def run(self):
     while True:
       self._wake.wait()
       self._wake.clear()
       if self._closing:
         break
-      with self._lock:
-        job, self._pending = self._pending, None
-      if job:
+      line = self._line
+      if line:
         try:
-          self._speak(*job)
-        except TTSError as e:
-          self.failed.emit(str(e))
-        except Exception as e:  # 朗讀失敗不能影響聊天
+          self._play_line(line)
+        except Exception as e:
           self.failed.emit(f"語音朗讀失敗：{e}")
+        line.cancel()
       with self._lock:
-        self.busy = self._pending is not None
+        self.busy = self._line is not None and self._line is not line
     if pygame.mixer.get_init():
       pygame.mixer.quit()
 
-  def _make(self, text: str, voice: dict, fallback: bool) -> bytes:
+  def _play_line(self, line: Line) -> None:
+    while clip := line.ready.get():
+      while not line.cancelled and not clip.done.wait(0.05):
+        pass
+      if line.cancelled:
+        return
+      if clip.warning:
+        self.fell_back.emit(clip.warning)
+      if clip.error:
+        self.failed.emit(clip.error)
+        return
+      self._play(clip.audio, line)
+
+  def _make(self, text: str, voice: dict, fallback: bool):
+    """回傳 (聲音, 警告)，在背景執行緒執行。"""
+    warning = ""
     custom = voice.get("custom")
     if custom:
       service = custom["service"]
       key = (service["id"], service["model"], custom["voice"], voice["rate"], text)
-      if key in self._cache:
-        self._cache.move_to_end(key)
-        return self._cache[key]
+      with self._lock:
+        if key in self._cache:
+          self._cache.move_to_end(key)
+          return self._cache[key], ""
       try:
         audio = synthesize(service, custom["voice"], text, voice["rate"])
       except TTSError as e:
         if not fallback:
           raise
-        self.fell_back.emit(f"{e}。先用內建聲音代替")
+        voice["custom"] = None  # 這段話剩下的句子直接用內建聲音，不再等一次失敗
+        warning = f"{e}。先用內建聲音代替"
       else:
-        self._cache[key] = audio
-        if len(self._cache) > CACHED_LINES:
-          self._cache.popitem(last=False)
-        return audio
+        with self._lock:
+          self._cache[key] = audio
+          if len(self._cache) > CACHED_LINES:
+            self._cache.popitem(last=False)
+        return audio, ""
     stream = edge_tts.Communicate(
         text, voice["role"], pitch=f"{voice['pitch']:+d}Hz", rate=f"{voice['rate']:+d}%"
     ).stream_sync()
-    return b"".join(chunk["data"] for chunk in stream if chunk["type"] == "audio")
+    return b"".join(chunk["data"] for chunk in stream if chunk["type"] == "audio"), warning
 
-  def _speak(self, load, volume, generation):
-    audio = load()
-    if not self._is_current(generation):
-      return
+  def _play(self, audio: bytes, line: Line) -> None:
     if not pygame.mixer.get_init():
       pygame.mixer.init()
     try:
       sound = pygame.mixer.Sound(io.BytesIO(audio))
-    except pygame.error as e:
-      raise TTSError("收到的內容不是可以播放的聲音") from e
+    except pygame.error:
+      self.failed.emit("收到的內容不是可以播放的聲音")
+      return
 
     frequency, _, channels = pygame.mixer.get_init()
     envelope = mouth_envelope(sound.get_raw(), frequency, channels)
-    sound.set_volume(volume / 100)
+    # 檔案結尾常有將近一秒的空白，略過才不會每句都停頓
+    voiced = max((i for i, level in enumerate(envelope) if level > 0.03), default=0)
+    ends_at = time.monotonic() + ((voiced + 1) * MOUTH_STEP_MS + TAIL_MS) / 1000
+    sound.set_volume(line.volume / 100)
     channel = sound.play()
     self.started_speaking.emit(envelope)
     try:
       while channel and channel.get_busy():
-        if not self._is_current(generation):
+        if line.cancelled or time.monotonic() > ends_at:
           channel.stop()
           break
-        self.msleep(40)
+        self.msleep(20)
     finally:
       self.finished_speaking.emit()
 

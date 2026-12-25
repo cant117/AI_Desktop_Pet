@@ -40,3 +40,51 @@ def speakable(text: str) -> str:
   text = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D#*_`]", "", text)
   text = text.strip()
   return text if re.search(r"\w", text) else ""
+
+
+# 中文標點後面就能斷句；英文標點要看後面，避免切開 3.5 或網址
+_SENTENCE_END = re.compile(
+    r"(?:[。！？…～\n]|[!?](?=[\s\u3000-\u9fff])|\.(?=\s))[。！？!?…～\s」』”’）)]*"
+)
+FIRST_SENTENCE = 4  # 第一句盡快念出來，後面的湊長一點，語氣才自然
+NEXT_SENTENCE = 14
+
+
+def _is_closed(text: str) -> bool:
+  """括號、動作描寫（*...*）或程式碼還沒收尾時不能切，否則會被念出來。"""
+  text = re.sub(r"^\s*\* ", "", text, flags=re.M)  # 項目符號
+  return (
+      text.count("```") % 2 == 0
+      and text.count("*") % 2 == 0
+      and all(text.count(a) <= text.count(b) for a, b in ("（）", "()", "[]"))
+  )
+
+
+class SentenceSplitter:
+  """AI 還在寫的時候，從越來越長的文字裡取出已經完整的句子。"""
+
+  def __init__(self):
+    self._taken = ""
+    self._first = True
+
+  def feed(self, text: str, final: bool = False) -> list:
+    if not text.startswith(self._taken):
+      self._taken = ""  # 使用工具後會重新開始寫一段
+    start = len(self._taken)
+    sentences = []
+    for match in _SENTENCE_END.finditer(text, start):
+      if match.end() == len(text) and not final:
+        break  # 後面可能還有「！」或引號
+      chunk = text[start : match.end()]
+      spoken = speakable(chunk) if _is_closed(chunk) else ""
+      if len(spoken) >= (FIRST_SENTENCE if self._first else NEXT_SENTENCE):
+        sentences.append(spoken)
+        self._first = False
+        start = match.end()
+    if final:
+      rest = speakable(text[start:])
+      if rest:
+        sentences.append(rest)
+      start = len(text)
+    self._taken = text[:start]
+    return sentences

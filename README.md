@@ -49,6 +49,7 @@
 | SiliconFlow | `speech:` 開頭的音色 ID。國際版的 Base URL 改成 `https://api.siliconflow.com/v1` |
 | 其他 | 任何提供 OpenAI 相容 `/audio/speech` 的服務，包含自己電腦上的 |
 
+AI 寫完第一句就會開始念，後面的句子邊播邊準備。
 雲端配音失敗時，會先用內建聲音代替並跳出通知。請不要複製沒有同意的真人聲音。
 
 ## 資料會傳到哪裡

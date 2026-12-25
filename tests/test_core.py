@@ -36,9 +36,9 @@ from petapp.live2d import (
 from petapp.llm import Cancelled, LLMClient, LLMError
 from petapp.memory import ReminderStore, first_due, parse_extracted
 from petapp.state import StateStore
-from petapp.text import clean_reply, speakable
+from petapp.text import SentenceSplitter, clean_reply, speakable
 from petapp.tools import TOOLS, ToolRunner
-from petapp.voice import mouth_envelope
+from petapp.voice import MAX_SPOKEN, TOO_LONG, Line, mouth_envelope
 
 
 class FakeServer:
@@ -379,6 +379,54 @@ class LocalTest(unittest.TestCase):
     self.assertFalse(config.can_chat())
     config["profiles"][0]["base_url"] = "http://localhost:11434/v1"
     self.assertTrue(config.can_chat())
+
+  def test_sentences(self):
+    def stream(text):
+      splitter, out = SentenceSplitter(), []
+      for end in range(1, len(text) + 1):
+        out += splitter.feed(clean_reply(text[:end], streaming=True)[0])
+      return out + splitter.feed(clean_reply(text)[0], final=True)
+
+    self.assertEqual(
+        stream("哼！才不是等你呢。今天外面很冷，記得多穿一點喔！晚安[害羞]"),
+        ["哼！才不是等你呢。", "今天外面很冷，記得多穿一點喔！", "晚安"],
+    )
+    self.assertEqual(stream("（轉頭。偷看）你回來啦？！我等好久。"), ["你回來啦？！", "我等好久。"])
+    self.assertEqual(stream("*跳起來！* 太好了呢！"), ["太好了呢！"])
+    self.assertEqual(stream("版本是 3.5.1 喔，看 https://a.b/c?d=1 吧"), ["版本是 3.5.1 喔，看  吧"])
+    self.assertEqual(stream("<think>先想。再想。</think>你好呀主人。"), ["你好呀主人。"])
+    self.assertNotIn("print", "".join(stream("給你程式碼。\n```\nprint(1)。\n```\n這樣就可以了。")))
+    # 使用工具後重新開始寫，前一段不會重複念
+    splitter = SentenceSplitter()
+    self.assertEqual(splitter.feed("我看一下喔。好"), ["我看一下喔。"])
+    self.assertEqual(splitter.feed("現在是晴天。", final=True), ["現在是晴天。"])
+
+  def test_speech_line(self):
+    gate = threading.Event()
+
+    def make(text):
+      if text.startswith("第一"):
+        gate.wait(5)  # 第一句比較慢，播放順序也不能亂
+      return text.encode(), ""
+
+    line = Line(make, 2)
+    line.feed("第一句話在這裡。第二句話也寫好了，跟著準備。還沒")
+    clips = [line.ready.get(timeout=2), line.ready.get(timeout=2)]
+    self.assertTrue(clips[1].done.wait(2))
+    self.assertFalse(clips[0].done.is_set())
+    gate.set()
+    self.assertTrue(clips[0].done.wait(2))
+    self.assertEqual([c.audio.decode()[:2] for c in clips], ["第一", "第二"])
+    line.cancel()
+    line.feed("第一句話在這裡。第二句話也寫好了，跟著準備。還沒說完。", final=True)
+    self.assertIsNone(line.ready.get(timeout=2))
+    self.assertTrue(line.ready.empty())
+
+    line = Line(lambda text: (b"", ""), 2)
+    line.feed("這是一句剛好有十五個字的話喔。" * 40, final=True)
+    said = [clip.item for clip in iter(line.ready.get, None)]
+    self.assertEqual((said[-1], said.count(TOO_LONG)), (TOO_LONG, 1))
+    self.assertLessEqual(sum(map(len, said[:-1])), MAX_SPOKEN)
 
   def test_custom_voice(self):
     config = Config(self.path("v.json"), self.path("none.txt"))

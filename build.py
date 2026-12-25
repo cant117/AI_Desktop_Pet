@@ -24,7 +24,7 @@ RESOURCES = [
     "assets/arrow_down.png",
 ]
 FORBIDDEN_NAMES = {
-    "config.json", "key.txt", "memory.json", "reminders.json", "character_data.json", "pet.png",
+    "config.json", "key.txt", "api_key.txt", "memory.json", "reminders.json", "character_data.json", "pet.png",
 }
 FORBIDDEN_TYPES = (".moc3", ".model3.json", ".exp3.json", ".motion3.json", ".wav")
 

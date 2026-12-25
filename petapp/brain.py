@@ -185,6 +185,7 @@ class Brain(QObject):
     self.bond.settle()
 
     self.speech = SpeechPlayer()
+    self._line = None  # 正在邊寫邊念的回覆
     self._voice_problem = ""
     self.speech.failed.connect(lambda message: print(f"[語音] {message}"))
     self.speech.fell_back.connect(self._on_voice_fallback)
@@ -248,6 +249,7 @@ class Brain(QObject):
     if self._chat:  # 上一個角色講到一半的話不能算在新角色頭上
       self._chat.cancel()
       self._chat = None
+    self._line = None
     self.speech.stop_speaking()
     if self.companion_on:
       self._stop_companion()
@@ -381,6 +383,7 @@ class Brain(QObject):
       return
     if self._chat:
       self._chat.cancel()  # 新訊息優先，舊的回覆直接作廢
+    self._line = None
     self.speech.stop_speaking()
     self.thinking.emit(hint)
     runner = None
@@ -410,6 +413,7 @@ class Brain(QObject):
   def _on_partial(self, worker, text: str) -> None:
     if worker is self._chat:
       self.partial.emit(text)
+      self._narrate(text)
 
   def _on_reply(self, worker, text: str, mood: str) -> None:
     if worker is not self._chat:
@@ -417,11 +421,25 @@ class Brain(QObject):
     self._chat = None
     self._remember(worker.remember, text)
     self.replied.emit(text, mood)
-    self.speak(text)
+    self._narrate(text, final=True)
+
+  def _narrate(self, text: str, final: bool = False) -> None:
+    """AI 還在寫，就先念已經寫好的句子。中途被打斷的話，剩下的不會再念。"""
+    if self._line is None:
+      voice = self.config.voice(self.folder)
+      if not voice["enabled"]:
+        return
+      self._line = self.speech.begin(voice)
+    self._line.feed(text, final)
+    if final:
+      self._line = None
 
   def _on_error(self, worker, message: str) -> None:
     if worker is self._chat:
       self._chat = None
+      if self._line:
+        self._line.end()  # 已經寫好的句子念完就停
+        self._line = None
       self.failed.emit(message)
 
   def speak(self, text: str) -> None:

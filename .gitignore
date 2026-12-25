@@ -1,6 +1,7 @@
 # 個人資料與金鑰
 config.json
 key.txt
+api_key.txt
 memory.json
 character_data.json
 reminders.json
@@ -11,7 +12,7 @@ web/*/
 assets/pet.png
 
 # 舊版與產生的檔案
-pet_*.py
+/pet_*.py
 Modelfile
 啟動.txt
 dist/
