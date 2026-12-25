@@ -2,10 +2,12 @@
 
 from datetime import datetime
 import threading
+import time
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from .llm import Cancelled, LLMClient, LLMError
+from .local_ai import install
 from .memory import EXTRACT_SYSTEM, extract_prompt, parse_extracted
 from .text import MOOD_INSTRUCTION, clean_reply
 from .tools import (
@@ -19,11 +21,16 @@ COMPANION_TOKENS = 150
 IGNORED_WINDOWS = ("桌面", "工作管理員", "Program Manager", "Task Manager")
 
 
-def build_system(persona: str, *context: str) -> str:
+def now_text() -> str:
+  now = datetime.now()
+  return f"{now:%Y-%m-%d %H:%M}（星期{'一二三四五六日'[now.weekday()]}）"
+
+
+def build_system(persona: str, *context: str, clock: bool = True) -> str:
   return "\n\n".join([
       persona,
       *filter(None, context),
-      f"【現在時間】：{datetime.now():%Y-%m-%d %H:%M}（星期{'一二三四五六日'[datetime.now().weekday()]}）",
+      *([f"【現在時間】：{now_text()}"] if clock else []),
       MOOD_INSTRUCTION,
   ])
 
@@ -241,3 +248,38 @@ class TaskWorker(QThread):
       self.failed.emit(str(e))
     except Exception as e:
       self.failed.emit(f"{type(e).__name__}: {e}")
+
+
+class BrainDownload(QThread):
+  """下載內建大腦。關閉桌寵或按取消都會保留進度，下次接著下載。"""
+
+  progress = pyqtSignal(object, object)  # 位元組會超過 32 位元整數
+  succeeded = pyqtSignal()
+  failed = pyqtSignal(str)
+  cancelled = pyqtSignal()
+
+  def __init__(self, model: str):
+    super().__init__()
+    self.model = model
+    self._cancelled = False
+    self._shown = 0.0
+
+  def cancel(self):
+    self._cancelled = True
+
+  def _on_progress(self, done, total):
+    now = time.monotonic()
+    if now - self._shown > 0.2 or done == total:
+      self._shown = now
+      self.progress.emit(done, total)
+
+  def run(self):
+    try:
+      install(self.model, self._on_progress, lambda: self._cancelled)
+      self.succeeded.emit()
+    except Cancelled:
+      self.cancelled.emit()
+    except LLMError as e:
+      self.failed.emit(str(e))
+    except OSError as e:
+      self.failed.emit(f"檔案寫入失敗：{e.strerror or e}")

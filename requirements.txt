@@ -6,4 +6,5 @@ psutil
 edge-tts>=7.0
 pygame
 SpeechRecognition
+audioop-lts; python_version >= "3.13"
 PyAudio

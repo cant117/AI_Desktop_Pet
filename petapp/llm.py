@@ -10,7 +10,9 @@ from urllib.parse import urlparse
 
 import requests
 
-from .config import decrypt_key, is_local
+from .config import decrypt_key, direct_local, is_local
+from .errors import Cancelled, LLMError
+from .local_ai import is_builtin, server
 
 ANTHROPIC_VERSION = "2026-10-21"
 CONNECT_TIMEOUT = 10
@@ -22,14 +24,6 @@ THINKING_HEADROOM = 2048
 
 # 記住各模型不接受的參數，之後就不必每次都先失敗一次
 _quirks: dict = {}
-
-
-class LLMError(Exception):
-  """可以直接顯示給使用者看的錯誤。"""
-
-
-class Cancelled(Exception):
-  pass
 
 
 def _friendly_error(status: int, detail: str) -> str:
@@ -68,11 +62,12 @@ class LLMClient:
     self.extra = dict(profile.get("extra") or {})
     self.api_key = decrypt_key(profile.get("api_key", ""))
     self.base_url = self._normalize_url(profile.get("base_url", ""))
+    self._builtin = self.model if is_builtin(profile) else ""
     self._cancelled = False
     self._response = None
 
   def _normalize_url(self, url: str) -> str:
-    url = url.strip().rstrip("/")
+    url = direct_local(url.strip().rstrip("/"))
     for suffix in ("/chat/completions", "/messages"):
       if url.endswith(suffix):
         url = url[: -len(suffix)]
@@ -124,6 +119,22 @@ class LLMClient:
       wire.extend(self._encode_tool_round(turn, run_tool))
     return text
 
+  def warm_up(self, system: str, tools: list) -> None:
+    """讓內建大腦先載入並讀完固定的提示，之後第一句話才不用等。"""
+    wire = [{"role": "user", "content": "嗨"}]
+    response = self._http(
+        "POST", "/chat/completions", self._build_payload(system, wire, 1, 0, tools, True)
+    )
+    self._response = response
+    try:
+      for _ in response.iter_content(4096):
+        pass
+    except (OSError, AttributeError, ValueError) as e:
+      raise Cancelled() from e
+    finally:
+      self._response = None
+      response.close()
+
   # ----------------- 請求 -----------------
   def _check_ready(self, need_model: bool = True) -> None:
     if not self.base_url:
@@ -148,6 +159,8 @@ class LLMClient:
   def _http(self, method: str, path: str, payload: dict = None):
     if self._cancelled:
       raise Cancelled()
+    if self._builtin:  # 第一次使用時會等模型載入
+      self.base_url, self.api_key = server.ensure(self._builtin, lambda: self._cancelled)
     try:
       return requests.request(
           method,
@@ -162,6 +175,8 @@ class LLMClient:
           allow_redirects=False,  # 不讓金鑰跟著轉址送到別的主機
       )
     except requests.exceptions.ConnectionError as e:
+      if self._builtin:
+        raise LLMError("內建大腦中斷了，請再試一次") from e
       if is_local(self.base_url):
         raise LLMError("連不上本機的 AI 服務，請確認 Ollama 已經啟動") from e
       raise LLMError("連不上 AI 服務，請檢查網路與 API 網址") from e
@@ -279,6 +294,8 @@ class LLMClient:
       finally:
         self._response = None
         response.close()
+        if self._builtin:
+          server.touch()
     raise LLMError("這個模型不接受目前的參數設定")
 
   # ----------------- 解析串流 -----------------

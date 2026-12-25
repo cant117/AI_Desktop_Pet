@@ -6,10 +6,14 @@ import ctypes
 from ctypes import wintypes
 import json
 import os
+import re
 import sys
 import tempfile
 from urllib.parse import urlparse
 import uuid
+
+from .local_ai import PROVIDER as BUILTIN_AI
+from .local_ai import installed, is_builtin
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if getattr(sys, "frozen", False):
@@ -32,7 +36,11 @@ HTML_PATH = os.path.join(RESOURCE_DIR, "web", "index.html")
 
 CONFIG_VERSION = 2
 CUSTOM_VOICE = "custom:"  # 聲音設定以此開頭時，代表使用匯入的音色
-VOICE_FIELDS = ("role", "pitch", "rate")  # 每個角色各自的聲音設定
+# 聲音的調整值：音調（Hz）、語速（%）、少女感（%，把共鳴往上移，見 voice.brighten）
+TUNING = ("pitch", "rate", "tone")
+GIRL_TUNING = {"pitch": -8, "rate": 3, "tone": 16}  # 預設聲音「曉伊少女」
+PLAIN_TUNING = {"pitch": 10, "rate": 6, "tone": 0}  # 其他聲音
+VOICE_FIELDS = ("role", *TUNING)  # 每個角色各自的聲音設定
 
 DEFAULT_PERSONA = (
     "你是一隻傲嬌但體貼的桌面女僕小貓助理。說話簡短精煉（2句以內），句尾加喵~。\n"
@@ -42,11 +50,28 @@ DEFAULT_PERSONA = (
 
 # 服務商範本。model 留空代表請使用者按「取得模型列表」挑選，避免寫死會過期的名稱。
 # extra 會原樣併入請求內容，用來關閉思考模式（桌寵需要短而快的回覆）。
+# key_url 是申請金鑰的頁面。
 PROVIDERS = {
+    BUILTIN_AI: {
+        "label": "內建大腦",
+        "kind": "openai",
+        "base_url": "http://127.0.0.1",  # 每次啟動的連接埠不同，由 local_ai 決定
+        "model": "",
+        "extra": {"chat_template_kwargs": {"enable_thinking": False}},
+    },
+    "groq": {
+        "label": "Groq（有免費額度）",
+        "kind": "openai",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "qwen/qwen3.8-27b",
+        "extra": {"reasoning_effort": "none"},
+        "key_url": "https://console.groq.com/keys",
+    },
     "deepseek": {
         "label": "DeepSeek",
         "kind": "openai",
         "base_url": "https://api.deepseek.com",
+        "key_url": "https://platform.deepseek.com/api_keys",
         "model": "deepseek-flash",
         "extra": {"thinking": {"type": "disabled"}},
     },
@@ -54,6 +79,7 @@ PROVIDERS = {
         "label": "OpenAI",
         "kind": "openai",
         "base_url": "https://api.openai.com/v1",
+        "key_url": "https://platform.openai.com/api-keys",
         "model": "",
         "extra": {},
     },
@@ -61,6 +87,7 @@ PROVIDERS = {
         "label": "Claude (Anthropic)",
         "kind": "anthropic",
         "base_url": "https://api.anthropic.com",
+        "key_url": "https://platform.claude.com/settings/keys",
         "model": "claude-haiku-5-5",
         "extra": {},
     },
@@ -68,6 +95,7 @@ PROVIDERS = {
         "label": "Google Gemini",
         "kind": "openai",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "key_url": "https://aistudio.google.com/apikey",
         "model": "",
         "extra": {},
     },
@@ -75,6 +103,7 @@ PROVIDERS = {
         "label": "OpenRouter",
         "kind": "openai",
         "base_url": "https://openrouter.ai/api/v1",
+        "key_url": "https://openrouter.ai/keys",
         "model": "",
         "extra": {},
     },
@@ -98,6 +127,7 @@ DEFAULTS = {
     "version": CONFIG_VERSION,
     "profiles": [],
     "chat_profile": "",
+    "builtin_gpu": True,  # 內建大腦有合適的顯示卡時就使用
     "vision_profile": "",  # 空字串 = 停用看螢幕；"same" = 與聊天相同
     "reply_tokens": 300,
     "temperature": 0.7,
@@ -105,8 +135,6 @@ DEFAULTS = {
     "voice": {
         "enabled": True,
         "role": "zh-CN-XiaoyiNeural",
-        "pitch": 10,
-        "rate": 6,
         "volume": 100,
     },
     "tts_services": [],  # 雲端配音服務：{"id", "name", "kind", "base_url", "model", "api_key"}
@@ -230,6 +258,11 @@ def is_local(url: str) -> bool:
   return (urlparse(url).hostname or "") in ("localhost", "127.0.0.1", "::1")
 
 
+def direct_local(url: str) -> str:
+  """Windows 會先嘗試 localhost 的 IPv6 位址，每次連線都白等 2 秒，所以直接用 IPv4。"""
+  return re.sub(r"^(https?://)localhost(?=[:/]|$)", r"\g<1>127.0.0.1", url, flags=re.IGNORECASE)
+
+
 def new_profile(provider: str, **overrides) -> dict:
   preset = PROVIDERS[provider]
   profile = {
@@ -270,7 +303,7 @@ class Config:
         "voice", {k: voice[k] for k in VOICE_FIELDS if k in voice}
     )
     self.data.pop("persona", None)
-    self.data["voice"].update({k: DEFAULTS["voice"][k] for k in VOICE_FIELDS})
+    self.data["voice"]["role"] = DEFAULTS["voice"]["role"]
     self.data["version"] = CONFIG_VERSION
     self.save()
 
@@ -309,7 +342,8 @@ class Config:
 
   def voice(self, folder: str) -> dict:
     """角色的聲音。使用匯入的音色時，附上合成需要的服務資料。"""
-    voice = {**self.data["voice"], **(self.character(folder).get("voice") or {})}
+    own = self.character(folder).get("voice") or {}
+    voice = {**self.data["voice"], **PLAIN_TUNING, **own}
     voice["selected"] = voice["role"]
     if voice["role"].startswith(CUSTOM_VOICE):
       item = self.custom_voice(voice["role"])
@@ -320,6 +354,10 @@ class Config:
         service = self.tts_service(item["service"])
         if service:
           voice["custom"] = {"service": dict(service), "voice": item["voice"]}
+          # 音調與少女感只影響雲端失敗時的替代聲音
+          voice.update(pitch=GIRL_TUNING["pitch"], tone=GIRL_TUNING["tone"])
+    if voice["selected"] == DEFAULTS["voice"]["role"] and not any(k in own for k in TUNING):
+      voice.update(GIRL_TUNING)
     return voice
 
   def custom_voice(self, role: str):
@@ -342,9 +380,12 @@ class Config:
   def can_chat(self) -> bool:
     """是否已填好聊天服務。沒填好就不要主動發話，否則只會一直跳錯誤。"""
     profile = self.chat_profile()
+    if is_builtin(profile):
+      return installed(profile["model"])
     return bool(profile and (profile["api_key"] or is_local(profile["base_url"])))
 
   def vision_profile(self):
     if self.data["vision_profile"] == "same":
-      return self.chat_profile()
+      chat = self.chat_profile()
+      return None if is_builtin(chat) else chat  # 內建大腦看不懂圖片
     return self.profile(self.data["vision_profile"])

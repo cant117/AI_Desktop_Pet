@@ -46,8 +46,10 @@ def main() -> int:
   pet.panel_requested.connect(panel.open)
   brain.setup_needed.connect(lambda: panel.open("api"))
   pet.show()
-  if not config.can_chat():
-    QTimer.singleShot(800, lambda: panel.open("api"))
+  if config.can_chat():
+    brain.warm_up()
+  else:
+    QTimer.singleShot(800, panel.welcome)
 
   code = app.exec()
   panel.flush()

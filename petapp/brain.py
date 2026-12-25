@@ -10,21 +10,26 @@ import random
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from .bond import Bond, new_bond
-from .config import CUSTOM_VOICE, Config, new_id
+from . import local_ai
+from .config import CUSTOM_VOICE, DEFAULTS, TUNING, Config, new_id, new_profile
 from .files import Attachment
 from .live2d import list_characters
+from .llm import LLMClient
+from .local_ai import is_builtin
 from .memory import ReminderStore, memory_prompt
 from .state import StateStore
 from .system import idle_seconds
-from .tools import ToolRunner
+from .tools import TOOL_NOTE, TOOL_RULE, ToolRunner, wants_action
 from .voice import ListenWorker, SpeechPlayer
 from .weather import WeatherError, fetch_weather
 from .workers import (
+    BrainDownload,
     ChatWorker,
     CompanionWorker,
     MemoryWorker,
     TaskWorker,
     build_system,
+    now_text,
 )
 
 MEMORY_UPDATE_INTERVAL = 4  # 每幾輪對話自動整理一次印象本
@@ -149,6 +154,7 @@ class Brain(QObject):
   focus_alert = pyqtSignal(str)
   sleep_changed = pyqtSignal(bool)
   voice_problem = pyqtSignal(str)
+  brain_changed = pyqtSignal()  # 內建大腦下載、切換或刪除
   _focus_requested = pyqtSignal(int)  # 工具在背景執行緒呼叫，用訊號轉回主執行緒
 
   def __init__(
@@ -209,6 +215,12 @@ class Brain(QObject):
     self._focus_timer = QTimer(self, interval=500)
     self._focus_timer.timeout.connect(self._tick_focus)
     self._focus_requested.connect(self.start_focus)
+
+    self.brain_download = None
+    local_ai.server.use_gpu = config["builtin_gpu"]
+    self._brain_timer = QTimer(self, interval=60000)
+    self._brain_timer.timeout.connect(self._check_brain)
+    self._brain_timer.start()
 
   # ----------------- 設定 -----------------
   def save_soon(self) -> None:
@@ -300,11 +312,14 @@ class Brain(QObject):
     return self._chat is not None
 
   # ----------------- 對話 -----------------
-  def _system_prompt(self) -> str:
+  def _system_prompt(self, tools: bool = True) -> str:
     return build_system(
         self.config.persona(self.folder),
         memory_prompt(self.memory),
         self.bond.prompt() if self.config["bond_enabled"] else "",
+        TOOL_RULE if tools else "",
+        # 內建大腦的時間寫在訊息裡：開頭的提示不變，就不用每分鐘重讀一次
+        clock=not is_builtin(self.config.chat_profile()),
     )
 
   def send(self, text: str) -> None:
@@ -313,7 +328,8 @@ class Brain(QObject):
       self.user_said.emit(text)
       self.restart_idle_timer()
       self._react("chat")
-      self._ask(text, "思考中...")
+      note = TOOL_NOTE if wants_action(text) else ""
+      self._ask(text + note, "思考中...", remember=text)
 
   def send_file(self, attachment: Attachment, request: str) -> None:
     vision = self.config.vision_profile()
@@ -385,18 +401,16 @@ class Brain(QObject):
       self._chat.cancel()  # 新訊息優先，舊的回覆直接作廢
     self._line = None
     self.speech.stop_speaking()
+    if is_builtin(profile):
+      extra.setdefault("remember", prompt)
+      prompt = f"（現在是 {now_text()}）\n{prompt}"
+      if not local_ai.server.running:
+        hint = "（剛睡醒，等我一下下...）"
     self.thinking.emit(hint)
-    runner = None
-    if tools:
-      runner = ToolRunner(
-          self.config["apps"],
-          self.config.vision_profile(),
-          self.reminders,
-          self._focus_requested.emit,
-      )
+    runner = self._tool_runner(extra.get("remember") or "") if tools else None
     worker = ChatWorker(
         profile,
-        self._system_prompt(),
+        self._system_prompt(tools),
         self.history,
         prompt,
         runner,
@@ -410,6 +424,73 @@ class Brain(QObject):
     worker.failed.connect(bind(self._on_error, worker))
     self.launch(worker)
 
+  def _tool_runner(self, request: str = "") -> ToolRunner:
+    return ToolRunner(
+        self.config["apps"],
+        self.config.vision_profile(),
+        self.reminders,
+        self._focus_requested.emit,
+        request,
+    )
+
+  # ----------------- 內建大腦 -----------------
+  def warm_up(self) -> None:
+    """先把內建大腦載入，第一句話才不用等。"""
+    profile = self.config.chat_profile()
+    if is_builtin(profile) and self.config.can_chat():
+      client = LLMClient(profile)
+      system, tools = self._system_prompt(), self._tool_runner().definitions()
+      worker = TaskWorker(lambda: client.warm_up(system, tools))
+      worker.cancel = client.cancel
+      self.launch(worker)
+
+  def install_brain(self, model: str) -> None:
+    if self.brain_download:
+      return
+    worker = self.brain_download = BrainDownload(model)
+    worker.succeeded.connect(lambda: self._brain_installed(model))
+    worker.finished.connect(self._brain_download_over)
+    self.launch(worker)
+
+  def _brain_download_over(self) -> None:
+    self.brain_download = None
+    self.brain_changed.emit()
+
+  def _brain_installed(self, model: str) -> None:
+    self.use_brain(model)
+    self.notice.emit("內建大腦準備好了，跟我說說話吧！")
+
+  def use_brain(self, model: str) -> None:
+    """改用內建大腦聊天。"""
+    profile = next((p for p in self.config["profiles"] if is_builtin(p)), None)
+    if not profile:
+      profile = new_profile(local_ai.PROVIDER)
+      self.config["profiles"].append(profile)
+    profile["model"] = model
+    self.config["chat_profile"] = profile["id"]
+    self.save_soon()
+    self.brain_changed.emit()
+    self.warm_up()
+
+  def remove_brain(self, model: str) -> None:
+    if self._chat and is_builtin(self.config.chat_profile()):
+      self._chat.cancel()
+    local_ai.remove(model)
+    self.brain_changed.emit()
+
+  def set_brain_gpu(self, enabled: bool) -> None:
+    self.config["builtin_gpu"] = enabled
+    local_ai.server.set_gpu(enabled)
+    self.save_soon()
+    self.warm_up()
+
+  def _check_brain(self) -> None:
+    if is_builtin(self.config.chat_profile()):
+      local_ai.server.stop_if_idle()
+    else:
+      local_ai.server.stop()
+
+  # ----------------- 回覆 -----------------
   def _on_partial(self, worker, text: str) -> None:
     if worker is self._chat:
       self.partial.emit(text)
@@ -456,8 +537,17 @@ class Brain(QObject):
   def use_voice(self, role: str) -> None:
     """指定目前角色的聲音，role 是微軟音色名稱或 custom:音色ID。"""
     character = self.config.character(self.folder, create=True)
-    character.setdefault("voice", {})["role"] = role
+    voice = character.setdefault("voice", {})
+    if voice.get("role", DEFAULTS["voice"]["role"]) != role:
+      self.reset_tuning()  # 調整值是配合原本的聲音，不帶到新的聲音
+    voice["role"] = role
     self._voice_problem = ""
+    self.save_soon()
+
+  def reset_tuning(self) -> None:
+    voice = self.config.character(self.folder).get("voice") or {}
+    for key in TUNING:
+      voice.pop(key, None)
     self.save_soon()
 
   def add_voice(self, service_id: str, item: dict) -> str:
@@ -743,6 +833,7 @@ class Brain(QObject):
     for worker in list(self._alive):
       if hasattr(worker, "cancel"):
         worker.cancel()
+    local_ai.server.stop()
     self.speech.close()
     stopped = all([worker.wait(1500) for worker in list(self._alive)])
     return stopped and self.speech.isFinished()

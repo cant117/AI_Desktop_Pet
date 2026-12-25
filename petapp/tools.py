@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 import io
 import os
+import re
 from urllib.parse import urlparse
 import webbrowser
 
@@ -102,6 +103,31 @@ TOOLS = [
     },
 ]
 
+# 小模型常常嘴上答應卻沒有動作，所以在人設之外再講清楚
+TOOL_RULE = (
+    "【工具使用】：主人要你設定提醒、開網頁、開程式、專注計時或查看電腦狀態時，"
+    "一定要先呼叫對應的工具，成功後才回覆。沒有呼叫工具就等於沒做，不可以假裝做好了。"
+)
+TOOL_NOTE = "\n（系統附註：如果這句話是要你做事，請先呼叫工具再回覆。）"
+_WANTS_ACTION = re.compile(
+    r"提醒|叫我|叫醒|鬧鐘|打開|開啟|啟動|幫我開|專心|專注|番茄鐘|電量|電池|CPU|記憶體|電腦.*(?:卡|慢|狀態)",
+    re.IGNORECASE,
+)
+
+
+def wants_action(text: str) -> bool:
+  return bool(_WANTS_ACTION.search(text))
+
+
+def spoken_repeat(text: str) -> str:
+  """小模型常會嘴上說「每天」，卻只設定一次。"""
+  if re.search(r"每個?(?:平日|工作日|上班日)|平日", text):
+    return "weekdays"
+  if re.search(r"每[天日]|天天|每個?(?:早上|晚上|中午)", text):
+    return "daily"
+  return ""
+
+
 SYSTEM_APPS = {
     "notepad": "notepad.exe",
     "記事本": "notepad.exe",
@@ -183,11 +209,13 @@ def find_start_menu_app(name: str):
 # ----------------- 工具執行 -----------------
 class ToolRunner:
 
-  def __init__(self, apps: dict, vision_profile, reminders, start_focus=None):
+  def __init__(self, apps: dict, vision_profile, reminders, start_focus=None, request: str = ""):
+    """request 是主人的原話，用來補上模型漏填的重複方式。"""
     self.apps = dict(apps)
     self.vision_profile = vision_profile
     self.reminders = reminders
     self.start_focus = start_focus
+    self.request = request
 
   def definitions(self) -> list:
     if self.vision_profile:
@@ -264,7 +292,7 @@ class ToolRunner:
     if not clock:
       due = self.reminders.add(content, float(arguments.get("minutes") or 0))
       return f"提醒已設定，會在 {due:%m/%d %H:%M} 通知主人"
-    repeat = str(arguments.get("repeat") or "").replace("once", "")
+    repeat = str(arguments.get("repeat") or "").replace("once", "") or spoken_repeat(self.request)
     weekday = arguments.get("weekday")
     due = first_due(clock, repeat, int(weekday) if weekday else None)
     self.reminders.add_at(content, due, repeat)

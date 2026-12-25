@@ -8,8 +8,8 @@ import json
 import os
 import time
 
-from PyQt6.QtCore import QEvent, QFile, QObject, Qt, QTime, QTimer
-from PyQt6.QtGui import QKeySequence
+from PyQt6.QtCore import QEvent, QFile, QObject, Qt, QTime, QTimer, QUrl
+from PyQt6.QtGui import QDesktopServices, QKeySequence
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -44,13 +44,15 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from . import tts
+from . import local_ai, tts
 from .brain import Brain
 from .config import (
     CUSTOM_VOICE,
     DEFAULT_PERSONA,
     MODEL_DIR,
+    PLAIN_TUNING,
     PROVIDERS,
+    TUNING,
     decrypt_key,
     encrypt_key,
     new_id,
@@ -68,6 +70,7 @@ from .live2d import (
     list_models,
 )
 from .llm import LLMClient, is_local
+from .local_ai import is_builtin
 from .memory import MEMORY_FIELDS, REPEATS, first_due
 from .system import autostart_enabled, set_autostart
 from .theme import MENU_STYLE, PANEL_STYLE
@@ -316,8 +319,11 @@ class ApiPage(Page):
     self._loading = False
     self._tasks = set()
 
-    self.body.addWidget(hint("新增你自己的 AI 服務，再選擇要用哪一個聊天。變更會自動儲存。"))
+    self.brain_card = BrainCard(brain)
+    self.body.addWidget(self.brain_card)
+    brain.brain_changed.connect(lambda: self._reload_list(self.config["chat_profile"]))
 
+    self.body.addWidget(section("使用中的 AI"))
     use = self.form()
     self.chat_combo = QComboBox()
     self.vision_combo = QComboBox()
@@ -329,6 +335,7 @@ class ApiPage(Page):
     use.addRow("", self.vision_note)
 
     self.body.addWidget(section("我的服務"))
+    self.body.addWidget(hint("也可以接上自己的 AI 服務。變更會自動儲存。"))
     columns = QHBoxLayout()
     columns.setSpacing(18)
     left = QVBoxLayout()
@@ -339,7 +346,8 @@ class ApiPage(Page):
     menu = QMenu(self.add_button)
     menu.setStyleSheet(MENU_STYLE)
     for key, preset in PROVIDERS.items():
-      menu.addAction(preset["label"], lambda k=key: self._add_profile(k))
+      if key != local_ai.PROVIDER:  # 內建大腦由上面的區塊管理
+        menu.addAction(preset["label"], lambda k=key: self._add_profile(k))
     self.add_button.setMenu(menu)
     self.remove_button = QPushButton("刪除")
     self.remove_button.clicked.connect(self._remove_profile)
@@ -361,8 +369,13 @@ class ApiPage(Page):
     self.key.setEchoMode(QLineEdit.EchoMode.Password)
     self.forget_key = QPushButton("移除")
     self.forget_key.clicked.connect(self._forget_key)
+    self.get_key = QPushButton("取得金鑰")
+    self.get_key.setToolTip("用瀏覽器打開這個服務申請金鑰的頁面")
+    self.get_key.clicked.connect(self._open_key_page)
     key_row = QHBoxLayout()
+    key_row.setSpacing(6)
     key_row.addWidget(self.key, 1)
+    key_row.addWidget(self.get_key)
     key_row.addWidget(self.forget_key)
     self.model = QComboBox(editable=True)
     self.model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
@@ -370,6 +383,7 @@ class ApiPage(Page):
     self.fetch_button = QPushButton("取得列表")
     self.fetch_button.clicked.connect(self._fetch_models)
     model_row = QHBoxLayout()
+    model_row.setSpacing(6)
     model_row.addWidget(self.model, 1)
     model_row.addWidget(self.fetch_button)
     self.extra = QLineEdit(placeholderText="選填，JSON 格式")
@@ -431,7 +445,8 @@ class ApiPage(Page):
     for profile in profiles:
       label = f"{profile['name']} · {profile['model'] or '未選模型'}"
       self.chat_combo.addItem(label, profile["id"])
-      self.vision_combo.addItem(label, profile["id"])
+      if not is_builtin(profile):  # 內建大腦看不懂圖片
+        self.vision_combo.addItem(label, profile["id"])
     self.chat_combo.setCurrentIndex(
         max(0, self.chat_combo.findData(self.config["chat_profile"]))
     )
@@ -455,6 +470,8 @@ class ApiPage(Page):
     self.config["vision_profile"] = self.vision_combo.currentData() or ""
     self.brain.save_soon()
     self._update_vision_note()
+    self.brain_card.refresh()
+    self.brain.warm_up()
 
   def _load_form(self, _=None):
     if self._loading:
@@ -473,6 +490,10 @@ class ApiPage(Page):
     extra = profile.get("extra")
     self.extra.setText(json.dumps(extra, ensure_ascii=False) if extra else "")
     self._show_key_state(profile)
+    self.get_key.setVisible(self._key_url(profile) != "")
+    editable = not is_builtin(profile)
+    for field in (self.name, self.kind, self.base_url, self.key, self.model, self.fetch_button, self.extra):
+      field.setEnabled(editable)
     self._loading = False
 
   def _show_key_state(self, profile):
@@ -490,10 +511,30 @@ class ApiPage(Page):
       text = "貼上你的 API 金鑰"
     self.key.setPlaceholderText(text)
 
+  def _key_url(self, profile) -> str:
+    return PROVIDERS.get(profile.get("provider"), {}).get("key_url", "")
+
+  def _open_key_page(self):
+    QDesktopServices.openUrl(QUrl(self._key_url(self._current() or {})))
+
+  def start_with_free_key(self):
+    """首次啟動選「貼上免費金鑰」：準備好服務，只差貼上金鑰。"""
+    ready = next((p for p in self.config["profiles"] if p.get("provider") == "groq"), None)
+    if ready:
+      self.config["chat_profile"] = ready["id"]
+      self._reload_list(ready["id"])
+    else:
+      self._add_profile("groq", use=True)
+    set_status(self.status, "按「取得金鑰」註冊並建立金鑰，貼到上面，再按「測試連線」。免費額度每天約 100 次。", "busy")
+    self.key.setFocus()
+    QTimer.singleShot(100, lambda: self.window().show_widget(self.status))
+
   def _save_form(self, _=None) -> bool:
     profile = self._current()
     if self._loading or profile is None:
       return False
+    if is_builtin(profile):
+      return True
     ok = True
     raw_extra = self.extra.text().strip()
     try:
@@ -526,10 +567,10 @@ class ApiPage(Page):
       self._show_key_state(profile)
       self.brain.save_soon()
 
-  def _add_profile(self, provider):
+  def _add_profile(self, provider, use=False):
     profile = new_profile(provider)
     self.config["profiles"].append(profile)
-    if not self.config.chat_profile():
+    if use or not self.config.chat_profile():
       self.config["chat_profile"] = profile["id"]
     self.brain.save_soon()
     self._reload_list(profile["id"])
@@ -539,9 +580,8 @@ class ApiPage(Page):
     profile = self._current()
     if not profile:
       return
-    answer = QMessageBox.question(
-        self, "刪除服務", f"確定要刪除「{profile['name']}」和它的金鑰嗎？"
-    )
+    detail = "嗎？下載的模型會保留" if is_builtin(profile) else "和它的金鑰嗎？"
+    answer = QMessageBox.question(self, "刪除服務", f"確定要刪除「{profile['name']}」{detail}")
     if answer != QMessageBox.StandardButton.Yes:
       return
     self.config["profiles"].remove(profile)
@@ -603,6 +643,191 @@ class ApiPage(Page):
       set_status(self.status, f"連線成功（{seconds:.1f} 秒）：{reply[:80]}", "good")
 
     self._run("正在測試...", check, done)
+
+
+class BrainCard(QWidget):
+  """內建大腦的下載、切換與刪除。下載由 Brain 進行，關掉面板也會繼續。"""
+
+  def __init__(self, brain: Brain):
+    super().__init__()
+    self.brain = brain
+    self._message = ("", "busy")
+    layout = QVBoxLayout(self)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(8)
+    layout.addWidget(section("內建大腦"))
+    layout.addWidget(
+        hint("不用金鑰、不用註冊。下載一次之後就在你的電腦上執行，對話不會傳到網路，也不用付費。")
+    )
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    self.models = QComboBox()
+    for key, model in local_ai.MODELS.items():
+      self.models.addItem(model.label, key)
+    self.models.currentIndexChanged.connect(self._on_model)
+    self.main = QPushButton(objectName="primary")
+    self.main.clicked.connect(self._on_main)
+    self.remove = QPushButton("刪除檔案")
+    self.remove.clicked.connect(self._remove)
+    row.addWidget(self.models, 1)
+    row.addWidget(self.main)
+    row.addWidget(self.remove)
+    layout.addLayout(row)
+    self.note = hint("")
+    layout.addWidget(self.note)
+    self.gpu = QCheckBox("有合適的獨立顯示卡時使用顯示卡")
+    self.gpu.setToolTip("會佔用約 4 GB 顯示卡記憶體。玩遊戲會卡的話可以關掉，改用處理器")
+    self.gpu.setChecked(brain.config["builtin_gpu"])
+    self.gpu.toggled.connect(brain.set_brain_gpu)
+    layout.addWidget(self.gpu)
+    self.bar = QProgressBar(textVisible=False)
+    self.bar.setRange(0, 1000)
+    layout.addWidget(self.bar)
+    self.status = QLabel()
+    self.status.setWordWrap(True)
+    layout.addWidget(self.status)
+    brain.brain_changed.connect(self.refresh)
+    current = brain.config.chat_profile()
+    self.select(current["model"] if is_builtin(current) else local_ai.recommended())
+    self.refresh()
+
+  def select(self, model: str):
+    self.models.setCurrentIndex(max(0, self.models.findData(model)))
+
+  def _on_model(self, _=None):
+    self._message = ("", "busy")
+    self.refresh()
+
+  def _in_use(self, model: str) -> bool:
+    profile = self.brain.config.chat_profile()
+    return is_builtin(profile) and profile["model"] == model and local_ai.installed(model)
+
+  def refresh(self):
+    model = self.models.currentData()
+    downloading = self.brain.brain_download is not None
+    ready = local_ai.installed(model)
+    in_use = self._in_use(model)
+    if downloading:
+      text = "取消下載"
+    elif in_use:
+      text = "使用中"
+    elif ready:
+      text = "使用這個"
+    else:
+      text = f"下載並使用（{max(0.1, local_ai.download_size(model) / 1e9):.1f} GB）"
+    self.main.setText(text)
+    self.main.setEnabled(downloading or not in_use)
+    self.models.setEnabled(not downloading)
+    self.remove.setVisible(ready and not downloading)
+    self.bar.setVisible(downloading)
+    self.note.setText(local_ai.MODELS[model].note)
+    set_status(self.status, *self._message)
+    self.status.setVisible(bool(self._message[0]))
+
+  def _show(self, text: str, state: str):
+    self._message = (text, state)
+    self.refresh()
+
+  def _on_main(self):
+    download = self.brain.brain_download
+    model = self.models.currentData()
+    if download:
+      download.cancel()
+      self._show("正在停止...", "busy")
+    elif local_ai.installed(model):
+      self.brain.use_brain(model)
+      self._show("已經改用內建大腦，第一次載入需要一點時間。", "good")
+    else:
+      self.start_download(model)
+
+  def start_download(self, model: str):
+    if self.brain.brain_download:
+      return
+    self.select(model)
+    self.bar.setValue(0)
+    self.brain.install_brain(model)
+    download = self.brain.brain_download
+    download.progress.connect(self._on_progress)
+    download.failed.connect(lambda text: self._show(text, "bad"))
+    download.cancelled.connect(lambda: self._show("已暫停，再按一次下載會從這裡繼續。", "busy"))
+    download.succeeded.connect(lambda: self._show("下載完成，可以開始聊天了。第一次載入需要一點時間。", "good"))
+    self._started = None
+    self._show("正在連線...可以關掉這個視窗，會繼續在背景下載。", "busy")
+
+  def _on_progress(self, done, total):
+    now = time.monotonic()
+    if self._started is None:
+      self._started = (now, done)
+    self.bar.setValue(int(done * 1000 / total))
+    if done >= total:
+      text = "正在檢查檔案..."
+    else:
+      text = f"已下載 {done / 1e9:.2f}／{total / 1e9:.2f} GB"
+      speed = (done - self._started[1]) / max(0.1, now - self._started[0])
+      if now - self._started[0] > 3 and speed > 0:
+        left = (total - done) / speed
+        text += f"，大約還要 {left / 60:.0f} 分鐘" if left > 90 else "，快好了"
+    self._message = (text, "busy")
+    set_status(self.status, *self._message)
+
+  def _remove(self):
+    model = self.models.currentData()
+    size = local_ai.MODELS[model].file.size / 1e9
+    answer = QMessageBox.question(
+        self, "刪除內建大腦", f"要刪除這個模型嗎？會空出 {size:.1f} GB，之後要用得重新下載。"
+    )
+    if answer == QMessageBox.StandardButton.Yes:
+      try:
+        self.brain.remove_brain(model)
+        self._show("已刪除。", "good")
+      except OSError:
+        self._show("刪除失敗，檔案可能正在使用中，請稍後再試。", "bad")
+
+
+class WelcomeDialog(QDialog):
+  """第一次啟動：三種讓桌寵開口說話的方式。"""
+
+  def __init__(self, parent=None):
+    super().__init__(parent, objectName="panel")
+    self.setWindowTitle("歡迎使用 AI 桌寵")
+    self.setStyleSheet(PANEL_STYLE)
+    self.setFixedWidth(500)
+    self.choice = ""
+    layout = QVBoxLayout(self)
+    layout.setContentsMargins(26, 22, 26, 20)
+    layout.setSpacing(9)
+    layout.addWidget(QLabel("要怎麼讓牠開口說話？", objectName="title"))
+    layout.addWidget(hint("選一個就好，之後可以在「API 連線」更換。"))
+    model = local_ai.MODELS[local_ai.recommended()]
+    size = local_ai.download_size(local_ai.recommended()) / 1e9
+    ready = local_ai.installed(local_ai.recommended())
+    for choice, title, detail in (
+        ("builtin", "使用內建大腦（建議）" if ready else "下載內建大腦（建議）",
+         "不用註冊、不用付費，"
+         + ("已經下載好了，馬上就能離線聊天。" if ready else f"下載 {size:.1f} GB 後就能離線聊天。")
+         + f"電腦建議有 {model.memory} GB 記憶體。"),
+        ("key", "貼上免費金鑰",
+         "到 Groq 註冊一個帳號並複製金鑰。不佔電腦資源，但每天約 100 次，對話會傳到 Groq。"),
+        ("own", "我已經有 Ollama 或 API",
+         "自己填寫服務網址、金鑰和模型。"),
+    ):
+      layout.addSpacing(4)
+      button = QPushButton(title, objectName="primary" if choice == "builtin" else "")
+      button.setMinimumHeight(38)
+      button.clicked.connect(lambda _, c=choice: self._choose(c))
+      layout.addWidget(button)
+      layout.addWidget(hint(detail))
+    later = QPushButton("之後再說")
+    later.clicked.connect(self.reject)
+    row = QHBoxLayout()
+    row.addStretch()
+    row.addWidget(later)
+    layout.addSpacing(6)
+    layout.addLayout(row)
+
+  def _choose(self, choice):
+    self.choice = choice
+    self.accept()
 
 
 # ----------------- 角色與人設 -----------------
@@ -1069,6 +1294,7 @@ class VoicePage(Page):
     for key, label, low, high, suffix in (
         ("pitch", "音調", -50, 50, " Hz"),
         ("rate", "語速", -50, 100, "%"),
+        ("tone", "少女感", 0, 30, "%"),
     ):
       box = self.slider(0, low, high, suffix, lambda v, k=key: self._set(k, v))
       self.bars[key] = box.findChild(QSlider)
@@ -1077,7 +1303,10 @@ class VoicePage(Page):
     preview.clicked.connect(self._preview)
     self.import_button = QPushButton("匯入音色...", objectName="primary")
     self.import_button.clicked.connect(self._import)
-    self.body.addLayout(button_row(preview, self.import_button))
+    reset = QPushButton("恢復預設")
+    reset.setToolTip("把音調、語速和少女感恢復成這個聲音的預設值")
+    reset.clicked.connect(self._reset_tuning)
+    self.body.addLayout(button_row(preview, reset, self.import_button))
     self.status = QLabel()
     self.status.setWordWrap(True)
     self.status.setTextFormat(Qt.TextFormat.PlainText)
@@ -1172,8 +1401,9 @@ class VoicePage(Page):
     self.roles.setCurrentIndex(self.roles.findData(selected))
     for key, bar in self.bars.items():
       bar.setValue(int(voice[key]))
-    self.bars["pitch"].setEnabled("custom" not in voice)
-    self.bars["pitch"].setToolTip("" if "custom" not in voice else "雲端配音不支援調整音調")
+    for key in ("pitch", "tone"):
+      self.bars[key].setEnabled("custom" not in voice)
+      self.bars[key].setToolTip("" if "custom" not in voice else "只有微軟語音可以調整")
     speed = "custom" not in voice or tts.supports_speed(voice["custom"]["service"])
     self.bars["rate"].setEnabled(speed)
     self.bars["rate"].setToolTip("" if speed else "免費模型不支援調整語速")
@@ -1182,8 +1412,16 @@ class VoicePage(Page):
   def _set(self, key, value):
     if not self._loading:
       character = self.config.character(self.brain.folder, create=True)
-      character.setdefault("voice", {})[key] = value
+      voice = character.setdefault("voice", {})
+      if "tone" not in voice:  # 先固定其他兩項，才不會跟著預設值一起改變
+        now = self.config.voice(self.brain.folder)
+        voice.update({k: now[k] for k in TUNING})
+      voice[key] = value
       self.brain.save_soon()
+
+  def _reset_tuning(self):
+    self.brain.reset_tuning()
+    self.refresh()
 
   def _set_enabled(self, enabled):
     self.bind("voice", "enabled")(enabled)
@@ -1886,7 +2124,7 @@ class ImportVoiceDialog(QDialog):
       voice["custom"] = {"service": dict(service), "voice": item["voice"]}
     else:
       voice.pop("custom", None)
-      voice["role"] = item["voice"]
+      voice.update(PLAIN_TUNING, role=item["voice"])
     self.brain.speech.say(PREVIEW_LINE, voice, fallback=False)
 
   def _on_speech_failed(self, text):
@@ -2033,6 +2271,25 @@ class ControlPanel(QWidget):
     self.raise_()
     self.activateWindow()
     self._switch(self.nav.currentRow())
+
+  def show_widget(self, widget):
+    self.stack.currentWidget().ensureWidgetVisible(widget)
+
+  def welcome(self):
+    dialog = WelcomeDialog()
+    dialog.exec()
+    if not dialog.choice:
+      return
+    self.open("api")
+    page = self.pages["api"]
+    if dialog.choice == "builtin":
+      model = local_ai.recommended()
+      if local_ai.installed(model):
+        self.brain.use_brain(model)
+      else:
+        page.brain_card.start_download(model)
+    elif dialog.choice == "key":
+      page.start_with_free_key()
 
   def confirm_file(self, attachment):
     dialog = SendFileDialog(self.brain, attachment)

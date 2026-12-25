@@ -5,6 +5,8 @@
 
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
+import io
 import json
 import os
 import sys
@@ -19,10 +21,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PIL import Image
 
-from petapp import llm, system, tts, weather
+from petapp import llm, local_ai, system, tts, weather
 from petapp.bond import DAILY_CAP, Bond
 from petapp.brain import is_bedtime
-from petapp.config import DEFAULTS, DEFAULT_PERSONA, Config, decrypt_key, encrypt_key
+from petapp.config import (
+    DEFAULTS,
+    DEFAULT_PERSONA,
+    GIRL_TUNING,
+    Config,
+    decrypt_key,
+    encrypt_key,
+    new_profile,
+)
 from petapp.files import MAX_TEXT_CHARS, AttachmentError, load_attachment
 from petapp.live2d import (
     BUILTIN,
@@ -37,8 +47,8 @@ from petapp.llm import Cancelled, LLMClient, LLMError
 from petapp.memory import ReminderStore, first_due, parse_extracted
 from petapp.state import StateStore
 from petapp.text import SentenceSplitter, clean_reply, speakable
-from petapp.tools import TOOLS, ToolRunner
-from petapp.voice import MAX_SPOKEN, TOO_LONG, Line, mouth_envelope
+from petapp.tools import TOOLS, ToolRunner, spoken_repeat, wants_action
+from petapp.voice import MAX_SPOKEN, TOO_LONG, Line, brighten, mouth_envelope
 
 
 class FakeServer:
@@ -209,6 +219,11 @@ class LLMTest(unittest.TestCase):
     with self.assertRaisesRegex(LLMError, "Ollama"):
       self.ask(LLMClient({"base_url": "http://127.0.0.1:1", "model": "m"}))
 
+  def test_localhost_skips_slow_ipv6(self):
+    url = lambda text: LLMClient({"base_url": text}).base_url
+    self.assertEqual(url("http://localhost:11434/v1/"), "http://127.0.0.1:11434/v1")
+    self.assertEqual(url("http://localhost.example.com/v1"), "http://localhost.example.com/v1")
+
   def test_cancel_interrupts_stream(self):
     _, client = self.serve((200, openai_text("a") [:1] + [3.0] + openai_text("b")))
     threading.Timer(0.4, client.cancel).start()
@@ -357,7 +372,7 @@ class LocalTest(unittest.TestCase):
     self.assertEqual(config.persona("fish"), "芽衣")
     self.assertEqual(config.persona("other"), DEFAULT_PERSONA)
     self.assertEqual(config.voice("fish")["pitch"], 9)
-    self.assertEqual(config.voice("other")["pitch"], DEFAULTS["voice"]["pitch"])
+    self.assertEqual(config.voice("other")["pitch"], GIRL_TUNING["pitch"])
     self.assertEqual(config.voice("other")["volume"], 40)  # 音量是共用的
     self.assertEqual(decrypt_key(config.chat_profile()["api_key"]), "sk-old")
     with open(self.path("config.json"), encoding="utf-8") as f:
@@ -407,7 +422,7 @@ class LocalTest(unittest.TestCase):
     def make(text):
       if text.startswith("第一"):
         gate.wait(5)  # 第一句比較慢，播放順序也不能亂
-      return text.encode(), ""
+      return text.encode(), "", 0
 
     line = Line(make, 2)
     line.feed("第一句話在這裡。第二句話也寫好了，跟著準備。還沒")
@@ -422,11 +437,25 @@ class LocalTest(unittest.TestCase):
     self.assertIsNone(line.ready.get(timeout=2))
     self.assertTrue(line.ready.empty())
 
-    line = Line(lambda text: (b"", ""), 2)
+    line = Line(lambda text: (b"", "", 0), 2)
     line.feed("這是一句剛好有十五個字的話喔。" * 40, final=True)
     said = [clip.item for clip in iter(line.ready.get, None)]
     self.assertEqual((said[-1], said.count(TOO_LONG)), (TOO_LONG, 1))
     self.assertLessEqual(sum(map(len, said[:-1])), MAX_SPOKEN)
+
+  def test_girl_voice(self):
+    config = Config(self.path("g.json"), self.path("none.txt"))
+    default, other = DEFAULTS["voice"]["role"], "zh-TW-HsiaoYuNeural"
+    for folder, voice in (("a", {}), ("b", {"role": default}), ("c", {"role": other}),
+                          ("d", {"role": default, "pitch": 5})):
+      config.character(folder, create=True)["voice"] = voice
+    tuning = lambda folder: tuple(config.voice(folder)[k] for k in ("pitch", "rate", "tone"))
+    self.assertEqual((tuning("a"), tuning("b")), ((-8, 3, 16),) * 2)
+    self.assertEqual(tuning("c"), (10, 6, 0))  # 其他聲音維持原樣
+    self.assertEqual(tuning("d"), (5, 6, 0))  # 自己調過的不改
+
+    raw = b"\x00\x10" * 44100  # 立體聲半秒
+    self.assertAlmostEqual(len(brighten(raw, 44100, 2, 16)) / len(raw), 1 / 1.16, places=2)
 
   def test_custom_voice(self):
     config = Config(self.path("v.json"), self.path("none.txt"))
@@ -686,6 +715,144 @@ class LocalTest(unittest.TestCase):
       with self.assertRaisesRegex(ModelError, message):
         import_models(self.path(name), web)
     self.assertEqual(os.listdir(web), [])
+
+
+class FileServer:
+  """會支援續傳的假下載網站。limit：第一次連線送到一半就斷線。"""
+
+  def __init__(self, files, limit=None):
+    outer = self
+    self.ranges = []
+
+    class Handler(BaseHTTPRequestHandler):
+
+      def do_GET(self):
+        data = files[self.path]
+        wanted = self.headers.get("Range")
+        outer.ranges.append(wanted)
+        start = int(wanted[6:-1]) if wanted else 0
+        self.send_response(206 if wanted else 200)
+        self.send_header("Content-Length", str(len(data) - start))
+        self.end_headers()
+        nonlocal limit
+        cut = None
+        if limit and len(data) > limit:
+          cut, limit = limit, None
+        self.wfile.write(data[start:cut])
+
+      def log_message(self, *_):
+        pass
+
+    self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    self.url = f"http://127.0.0.1:{self.server.server_port}"
+    threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+class LocalAITest(unittest.TestCase):
+
+  def prepare(self, limit=None, spoil=False):
+    folder = tempfile.TemporaryDirectory()
+    self.addCleanup(folder.cleanup)
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as z:
+      z.writestr("bin/llama-server.exe", "exe")
+      z.writestr("../ggml.dll", "dll")  # 不能寫到資料夾外面
+      z.writestr("bin/other.exe", "no")
+    files = {"/e.zip": packed.getvalue(), "/m.gguf": os.urandom(3 << 20)}
+    site = FileServer(files, limit)
+    self.addCleanup(site.server.server_close)
+    self.addCleanup(site.server.shutdown)
+
+    def item(name, path):
+      return local_ai.Download(
+          name, site.url + path, len(files[path]), hashlib.sha256(files[path]).hexdigest()
+      )
+
+    model = local_ai.Model("M", item("m.gguf", "/m.gguf"), 8, 4000, "")
+    if spoil:
+      files["/m.gguf"] = bytes(3 << 20)
+    for name, value in (
+        ("BRAIN_DIR", os.path.join(folder.name, "大腦")),
+        ("ENGINE", item("engine", "/e.zip")),
+        ("MODELS", {"m": model}),
+    ):
+      patch = mock.patch.object(local_ai, name, value)
+      patch.start()
+      self.addCleanup(patch.stop)
+    return site, files
+
+  def test_install_resumes_and_removes(self):
+    site, files = self.prepare(limit=(2 << 20) + 100)
+    seen = []
+    self.assertFalse(local_ai.installed("m"))
+    local_ai.install("m", lambda done, total: seen.append((done, total)))
+    self.assertTrue(local_ai.installed("m"))
+    self.assertIn(f"bytes={2 << 20}-", site.ranges)  # 斷線後從中斷的地方繼續
+    total = sum(map(len, files.values()))
+    self.assertEqual(seen[-1], (total, total))
+    engine = os.path.join(local_ai.BRAIN_DIR, "engine")
+    self.assertEqual(sorted(os.listdir(engine)), ["ggml.dll", "llama-server.exe"])
+    self.assertEqual(local_ai.download_size("m"), 0)
+    local_ai.remove("m")
+    self.assertFalse(os.path.exists(local_ai.BRAIN_DIR))
+
+  def test_cancel_keeps_progress(self):
+    self.prepare()
+    state = {"done": 0}
+    with self.assertRaises(Cancelled):
+      local_ai.install(
+          "m", lambda done, total: state.update(done=done), lambda: state["done"] > 1 << 20
+      )
+    self.assertLess(local_ai.download_size("m"), 3 << 20)
+    local_ai.install("m")
+    self.assertTrue(local_ai.installed("m"))
+
+  def test_wrong_content_is_rejected(self):
+    self.prepare(spoil=True)
+    with self.assertRaisesRegex(LLMError, "內容不正確"):
+      local_ai.install("m")
+    self.assertFalse(local_ai.installed("m"))
+    self.assertEqual(os.listdir(local_ai.BRAIN_DIR), ["engine"])
+
+  def test_choose_device(self):
+    listing = (
+        "Available devices:\n"
+        "  Vulkan0: AMD Radeon(TM) 610M (16238 MiB, 15426 MiB free)\n"
+        "  Vulkan1: NVIDIA GeForce RTX 5060 Laptop GPU (7899 MiB, 7131 MiB free)\n"
+    )
+    self.assertEqual(local_ai.choose_device(listing, 4500), "Vulkan1")
+    self.assertEqual(local_ai.choose_device(listing, 7500), "none")  # 顯示卡記憶體不夠
+    self.assertEqual(local_ai.choose_device("", 0), "none")
+
+  def test_profile_needs_download(self):
+    self.prepare()
+    config = Config(os.path.join(local_ai.BRAIN_DIR, "c.json"), "none.txt")
+    profile = new_profile("builtin", model="m")
+    config["profiles"] = [profile]
+    config["chat_profile"] = profile["id"]
+    config["vision_profile"] = "same"
+    self.assertFalse(config.can_chat())
+    self.assertIsNone(config.vision_profile())
+    with self.assertRaisesRegex(LLMError, "還沒有下載"):
+      LLMClient(profile).chat("s", [{"role": "user", "content": "嗨"}])
+    local_ai.install("m")
+    self.assertTrue(config.can_chat())
+
+  def test_repeat_comes_from_the_request(self):
+    for text, repeat in (("每天早上八點叫我起床", "daily"), ("平日七點叫我", "weekdays"), ("明天八點叫我", "")):
+      self.assertEqual(spoken_repeat(text), repeat)
+    with tempfile.TemporaryDirectory() as folder:
+      store = ReminderStore(os.path.join(folder, "r.json"))
+      ToolRunner({}, None, store, request="每天早上八點叫我")(
+          "set_reminder", {"content": "起床", "time": "08:00"}
+      )
+      self.assertEqual(store.items()[0]["repeat"], "daily")
+
+  def test_wants_action(self):
+    for text in ("十分鐘後提醒我喝水", "幫我打開 YouTube", "我要專心讀書", "電腦好卡"):
+      self.assertTrue(wants_action(text), text)
+    for text in ("你好", "今天好累", "台灣最高的山是哪座？"):
+      self.assertFalse(wants_action(text), text)
 
 
 if __name__ == "__main__":

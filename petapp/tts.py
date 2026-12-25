@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, quote, urlparse
 import edge_tts
 import requests
 
-from .config import decrypt_key, is_local
+from .config import decrypt_key, direct_local, is_local
 
 PROVIDERS = {
     "fish": {
@@ -104,7 +104,7 @@ def _reason(response) -> str:
 
 
 def _request(service: dict, method: str, path: str, **kwargs):
-  base = service["base_url"].strip().rstrip("/")
+  base = direct_local(service["base_url"].strip().rstrip("/"))
   if not base.startswith(("https://", "http://")):
     raise TTSError("Base URL 要以 https:// 開頭")
   headers = kwargs.pop("headers", {})

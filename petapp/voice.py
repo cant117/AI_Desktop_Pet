@@ -1,6 +1,7 @@
 """語音朗讀（微軟語音與雲端配音）與語音輸入。"""
 
 from array import array
+import audioop
 from collections import OrderedDict
 import io
 import queue
@@ -20,7 +21,7 @@ TOO_LONG = "後面有點長，我整理在聊天頁裡了。"
 TAIL_MS = 180  # 每句結尾保留的停頓
 
 VOICES = {
-    "zh-CN-XiaoyiNeural": "曉伊（活潑女聲）",
+    "zh-CN-XiaoyiNeural": "曉伊（少女音，預設）",
     "zh-CN-XiaoxiaoNeural": "曉曉（溫柔女聲）",
     "zh-TW-HsiaoChenNeural": "曉臻（台灣女聲）",
     "zh-TW-HsiaoYuNeural": "曉雨（台灣女聲）",
@@ -45,6 +46,12 @@ def mouth_envelope(raw: bytes, frequency: int, channels: int) -> list:
   if peak <= 0:
     return []
   return [round(min(1.0, level / peak * 1.1), 2) for level in levels]
+
+
+def brighten(raw: bytes, frequency: int, channels: int, tone: int) -> bytes:
+  """加快播放 tone%，讓共鳴一起升高，聽起來更年輕。只調音調的話聲音會變尖。"""
+  faster = round(frequency * (1 + tone / 100))
+  return audioop.ratecv(raw, 2, channels, faster, frequency, None)[0]
 
 
 class Line:
@@ -96,7 +103,7 @@ class Line:
     while clip := self._todo.get():
       if not self.cancelled:
         try:
-          clip.audio, clip.warning = self._make(clip.item)
+          clip.audio, clip.warning, clip.tone = self._make(clip.item)
         except TTSError as e:
           clip.error = str(e)
         except Exception as e:  # 朗讀失敗不能影響聊天
@@ -112,6 +119,7 @@ class Clip:
     self.audio = b""
     self.warning = ""
     self.error = ""
+    self.tone = 0
 
 
 class SpeechPlayer(QThread):
@@ -143,7 +151,7 @@ class SpeechPlayer(QThread):
       self.begin(voice, fallback).feed(text, final=True)
 
   def play_sample(self, url: str, volume: int) -> None:
-    line = self._start(Line(lambda link: (download_sample(link), ""), 1), volume)
+    line = self._start(Line(lambda link: (download_sample(link), "", 0), 1), volume)
     line.add(url)
     line.end()
 
@@ -198,10 +206,10 @@ class SpeechPlayer(QThread):
       if clip.error:
         self.failed.emit(clip.error)
         return
-      self._play(clip.audio, line)
+      self._play(clip.audio, line, clip.tone)
 
   def _make(self, text: str, voice: dict, fallback: bool):
-    """回傳 (聲音, 警告)，在背景執行緒執行。"""
+    """回傳 (聲音, 警告, 少女感)，在背景執行緒執行。"""
     warning = ""
     custom = voice.get("custom")
     if custom:
@@ -210,7 +218,7 @@ class SpeechPlayer(QThread):
       with self._lock:
         if key in self._cache:
           self._cache.move_to_end(key)
-          return self._cache[key], ""
+          return self._cache[key], "", 0
       try:
         audio = synthesize(service, custom["voice"], text, voice["rate"])
       except TTSError as e:
@@ -223,13 +231,14 @@ class SpeechPlayer(QThread):
           self._cache[key] = audio
           if len(self._cache) > CACHED_LINES:
             self._cache.popitem(last=False)
-        return audio, ""
+        return audio, "", 0
     stream = edge_tts.Communicate(
         text, voice["role"], pitch=f"{voice['pitch']:+d}Hz", rate=f"{voice['rate']:+d}%"
     ).stream_sync()
-    return b"".join(chunk["data"] for chunk in stream if chunk["type"] == "audio"), warning
+    audio = b"".join(chunk["data"] for chunk in stream if chunk["type"] == "audio")
+    return audio, warning, voice["tone"]
 
-  def _play(self, audio: bytes, line: Line) -> None:
+  def _play(self, audio: bytes, line: Line, tone: int) -> None:
     if not pygame.mixer.get_init():
       pygame.mixer.init()
     try:
@@ -239,6 +248,8 @@ class SpeechPlayer(QThread):
       return
 
     frequency, _, channels = pygame.mixer.get_init()
+    if tone:
+      sound = pygame.mixer.Sound(buffer=brighten(sound.get_raw(), frequency, channels, tone))
     envelope = mouth_envelope(sound.get_raw(), frequency, channels)
     # 檔案結尾常有將近一秒的空白，略過才不會每句都停頓
     voiced = max((i for i, level in enumerate(envelope) if level > 0.03), default=0)
