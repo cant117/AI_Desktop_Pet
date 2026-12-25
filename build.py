@@ -1,0 +1,93 @@
+"""把桌寵打包成可以分享的 zip。
+
+執行前先安裝：python -m pip install pyinstaller
+執行：python build.py
+只會放入程式本身與自己畫的素材，不含任何 Live2D 模型、金鑰、設定或記憶。
+"""
+
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import zipfile
+
+import PyInstaller.__main__
+
+ROOT = Path(__file__).resolve().parent
+NAME = "AI_Desktop_Pet"
+# 用白名單而不是整個資料夾，之後多放了檔案也不會不小心被打包
+RESOURCES = [
+    "web/index.html",
+    "web/catgirl.js",
+    "assets/icon.png",
+    "assets/arrow_up.png",
+    "assets/arrow_down.png",
+]
+FORBIDDEN_NAMES = {
+    "config.json", "key.txt", "memory.json", "reminders.json", "character_data.json", "pet.png",
+}
+FORBIDDEN_TYPES = (".moc3", ".model3.json", ".exp3.json", ".motion3.json", ".wav")
+
+GUIDE = """AI 桌寵
+
+1. 把整個資料夾解壓縮到你喜歡的位置，執行 AI_Desktop_Pet.exe。
+2. 第一次啟動會打開「API 連線」，選擇服務並貼上你自己的 API 金鑰，按「測試連線」。
+   使用本機的 Ollama 則不需要金鑰。
+3. 想換角色，到「Live2D 角色」匯入你有權使用的模型。匯入的模型需要網路才能顯示，內建角色不用。
+4. 想換聲音，到「語音」按「匯入音色」。微軟音色免費，其他雲端配音需要自己的金鑰。
+5. 開機自動啟動預設是關閉的，可以在「外觀與啟動」打開。
+
+Windows 可能會顯示「已保護您的電腦」，這是因為程式沒有購買數位簽章。
+設定、金鑰（已加密）和記憶存在 %APPDATA%\\AI_Desktop_Pet，刪除該資料夾就會全部清除。
+移除程式前，請先關閉開機自動啟動。
+
+本程式以 GPL v3 授權，條款見 LICENSE.txt，原始碼：
+https://github.com/cant117/AI_Desktop_Pet
+"""
+
+
+def main() -> None:
+  # OneDrive 會同步專案資料夾，所以在暫存區建置，只把成品放回來
+  with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+    arguments = [
+        str(ROOT / "pet.py"), "--name", NAME, "--windowed", "--noconfirm", "--clean",
+        "--icon", str(ROOT / "assets/icon.ico"),
+        "--distpath", f"{temp}/dist", "--workpath", f"{temp}/work", "--specpath", temp,
+        "--collect-data", "speech_recognition",
+    ]
+    for item in RESOURCES:
+      arguments += ["--add-data", f"{ROOT / item}{os.pathsep}{Path(item).parent}"]
+    PyInstaller.__main__.run(arguments)
+
+    app = Path(temp, "dist", NAME)
+    # 程式用不到的大型檔案：網頁除錯資源、離線語音模型、其他系統的執行檔
+    for unused in (
+        *app.rglob("*.debug.pak"),
+        *app.rglob("*devtools_resources.pak"),
+        *app.rglob("pocketsphinx-data"),
+        *app.rglob("flac-linux*"),
+        *app.rglob("flac-mac"),
+    ):
+      shutil.rmtree(unused) if unused.is_dir() else unused.unlink()
+    (app / "使用說明.txt").write_text(GUIDE, encoding="utf-8-sig")
+    shutil.copyfile(ROOT / "LICENSE", app / "LICENSE.txt")
+    files = [f for f in app.rglob("*") if f.is_file()]
+    bad = [
+        f for f in files
+        if f.name.lower() in FORBIDDEN_NAMES or f.name.lower().endswith(FORBIDDEN_TYPES)
+    ]
+    if bad:
+      raise SystemExit(f"停止打包，發現不該分享的檔案：{[f.name for f in bad]}")
+    draft = Path(temp, f"{NAME}.zip")
+    with zipfile.ZipFile(draft, "w", zipfile.ZIP_DEFLATED) as archive:
+      for f in files:
+        archive.write(f, Path(NAME) / f.relative_to(app))
+    output = ROOT / "dist"
+    output.mkdir(exist_ok=True)
+    shutil.copyfile(draft, output / draft.name)
+  size = (output / draft.name).stat().st_size / 1024 / 1024
+  print(f"完成：{output / draft.name}（{size:.0f} MB）")
+
+
+if __name__ == "__main__":
+  main()

@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <title>Live2D Pet Canvas</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: transparent !important;
+    }
+    #live2d-canvas {
+      width: 100vw;
+      height: 100vh;
+      display: block;
+    }
+    #builtin {
+      position: absolute;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      display: none;
+      transform-origin: 50% 0;
+    }
+  </style>
+
+  <!-- Live2D 核心與 PixiJS 依賴庫（只使用 Cubism 3 以上模型，不需要舊版 live2d.min.js） -->
+  <script src="https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/pixi.js@6.5.8/dist/browser/pixi.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/pixi-live2d-display@0.4.0/dist/cubism4.min.js"></script>
+</head>
+<body>
+  <canvas id="live2d-canvas"></canvas>
+
+  <!-- 內建角色：沒有匯入 Live2D 模型時使用 -->
+  <svg id="builtin" viewBox="0 0 460 540"></svg>
+  <script src="catgirl.js"></script>
+
+  <script>
+    let app = null;
+    let model = null;
+    let config = null;
+    let loadToken = 0;
+    let expressionTimeout = null;
+    let sleeping = false;
+    let eyesOpen = 1; // 1 睜開、0 閉上，睡著與醒來時平滑變化
+    let speech = null; // { levels, startedAt }
+
+    const MOUTH_STEP_MS = 50;
+    // 預設構圖：模型高度為畫面的 1.3 倍，頭頂貼近上緣。
+    // 以頭頂為基準縮放，放大時臉才不會跑出畫面。
+    const ZOOM = 1.3;
+    const TOP = 0.015;
+
+    function setFps(fps) {
+      BuiltinCharacter.setFps(fps);
+      if (!window.PIXI) return; // 沒有網路時仍可使用內建角色
+      PIXI.Ticker.shared.maxFPS = fps;
+      if (app) app.ticker.maxFPS = fps;
+    }
+
+    function ensureApp() {
+      if (app) return;
+      app = new PIXI.Application({
+        view: document.getElementById('live2d-canvas'),
+        backgroundAlpha: 0,
+        autoDensity: true,
+        antialias: true,
+        resolution: window.devicePixelRatio || 1,
+        resizeTo: window
+      });
+      window.addEventListener('resize', () => requestAnimationFrame(fitModel));
+    }
+
+    // ----------------- 供 Python 端呼叫的介面 -----------------
+    async function loadPet(nextConfig, fps) {
+      const token = ++loadToken;
+      if (nextConfig.builtin) {
+        removeModel();
+        config = nextConfig;
+        BuiltinCharacter.show(true);
+        fitModel();
+        console.log('[Live2D] ready builtin');
+        return;
+      }
+      try {
+        ensureApp();
+        setFps(fps);
+        const next = await PIXI.live2d.Live2DModel.from(nextConfig.settings, {
+          autoInteract: false // 由 Python 傳入全域視線
+        });
+        if (token !== loadToken) { // 載入途中又切換了模型
+          next.destroy({ children: true, texture: true, baseTexture: true });
+          return;
+        }
+        removeModel();
+        BuiltinCharacter.show(false);
+        config = nextConfig;
+        model = next;
+        const internal = model.internalModel;
+        internal.idParamEyeBallX = config.eyeX;
+        internal.idParamEyeBallY = config.eyeY;
+        // 在每一格送出前才寫入嘴型，否則會被動作與物理運算蓋掉
+        internal.on('beforeModelUpdate', applyFace);
+        app.stage.addChild(model);
+        fitModel();
+        console.log('[Live2D] ready ' + config.settings.url);
+      } catch (err) {
+        if (token !== loadToken) return;
+        console.error('[Live2D] load failed: ' + (err && err.message || err));
+      }
+    }
+
+    function removeModel() {
+      clearTimeout(expressionTimeout);
+      BuiltinCharacter.setMood('');
+      if (!model) return;
+      app.stage.removeChild(model);
+      model.destroy({ children: true, texture: true, baseTexture: true });
+      model = null;
+    }
+
+    function fitModel() {
+      if (config && config.builtin) {
+        BuiltinCharacter.setView(config.view);
+      }
+      if (!model) return;
+      const width = window.innerWidth, height = window.innerHeight;
+      const view = config.view; // zoom、x、y 都是百分比，y 往上為正
+      const scale = height * ZOOM * (view.zoom / 100) / model.internalModel.height;
+      model.scale.set(scale);
+      model.x = (width - model.internalModel.width * scale) / 2 + width * view.x / 100;
+      model.y = height * (TOP - view.y / 100);
+    }
+
+    /** 不重新載入模型，直接更新構圖與情緒對應 */
+    function updatePet(view, moods) {
+      if (!config) return;
+      config.view = view;
+      config.moods = moods;
+      fitModel();
+    }
+
+    /** 視線跟隨：-1.0 ~ 1.0 */
+    function setGlobalFocus(x, y) {
+      if (sleeping) x = y = 0;
+      BuiltinCharacter.setFocus(x, y);
+      if (model) model.internalModel.focusController.focus(x, sleeping ? -0.6 : y);
+    }
+
+    /** 依情緒切換表情；模型沒有對應表情時改播動作 */
+    function setMood(mood, duration = 5000) {
+      if (config && config.builtin) {
+        clearTimeout(expressionTimeout);
+        BuiltinCharacter.setMood(mood);
+        expressionTimeout = setTimeout(() => BuiltinCharacter.setMood(''), duration);
+        return;
+      }
+      if (!model) return;
+      clearTimeout(expressionTimeout);
+      const effect = config.moods[mood];
+      if (effect) {
+        playEffect(effect, duration);
+      } else {
+        resetExpression();
+        if (mood) playMotion();
+      }
+    }
+
+    /** effect 為 "exp:表情名稱" 或 "motion:動作群組" */
+    function playEffect(effect, duration = 5000) {
+      if (!model) return;
+      clearTimeout(expressionTimeout);
+      resetExpression();
+      const split = effect.indexOf(':');
+      const name = effect.slice(split + 1);
+      if (effect.slice(0, split) === 'exp') {
+        model.expression(name);
+        expressionTimeout = setTimeout(resetExpression, duration);
+      } else {
+        model.motion(name, undefined, PIXI.live2d.MotionPriority.FORCE);
+      }
+    }
+
+    function resetExpression() {
+      const manager = model && model.internalModel.motionManager.expressionManager;
+      if (manager) manager.resetExpression();
+    }
+
+    function playMotion() {
+      if (!model || !config.motionGroups.length) return;
+      const groups = config.motionGroups;
+      model.motion(groups[Math.floor(Math.random() * groups.length)]);
+    }
+
+    /** levels：每 50 毫秒一格的音量 */
+    function startSpeaking(levels) {
+      speech = { levels: levels, startedAt: performance.now() };
+    }
+
+    function stopSpeaking() {
+      speech = null;
+    }
+
+    function mouthLevel() {
+      if (!speech) return 0;
+      return speech.levels[Math.floor((performance.now() - speech.startedAt) / MOUTH_STEP_MS)] || 0;
+    }
+
+    BuiltinCharacter.mouth = mouthLevel;
+
+    function applyFace() {
+      const core = model.internalModel.coreModel;
+      if (speech) core.setParameterValueById(config.mouth, mouthLevel() * config.mouthMax);
+      eyesOpen = Math.max(0, Math.min(1, eyesOpen + (sleeping ? -0.06 : 0.12)));
+      if (eyesOpen < 1) {
+        for (const id of config.eyes) core.multiplyParameterValueById(id, eyesOpen);
+      }
+    }
+
+    /** 主人離開時打瞌睡 */
+    function setSleeping(value) {
+      sleeping = value;
+      BuiltinCharacter.setSleeping(value);
+      if (value) setGlobalFocus(0, 0);
+    }
+  </script>
+</body>
+</html>

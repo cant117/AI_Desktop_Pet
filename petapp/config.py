@@ -1,0 +1,350 @@
+"""設定檔讀寫、API 金鑰加密、舊版設定轉移。"""
+
+import base64
+import copy
+import ctypes
+from ctypes import wintypes
+import json
+import os
+import sys
+import tempfile
+from urllib.parse import urlparse
+import uuid
+
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if getattr(sys, "frozen", False):
+  # 打包成 exe 後，程式資料夾可能不能寫入，使用者資料改放 AppData
+  RESOURCE_DIR = sys._MEIPASS
+  DATA_DIR = os.path.join(os.environ["APPDATA"], "AI_Desktop_Pet")
+  MODEL_DIR = os.path.join(DATA_DIR, "characters")
+else:
+  RESOURCE_DIR = DATA_DIR = PROJECT_DIR
+  MODEL_DIR = os.path.join(PROJECT_DIR, "web")
+os.makedirs(MODEL_DIR, exist_ok=True)
+
+CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+MEMORY_FILE = os.path.join(DATA_DIR, "memory.json")  # 舊版共用記憶，只用於轉移
+STATE_FILE = os.path.join(DATA_DIR, "character_data.json")
+REMINDER_FILE = os.path.join(DATA_DIR, "reminders.json")
+LEGACY_KEY_FILE = os.path.join(DATA_DIR, "key.txt")
+ASSET_DIR = os.path.join(RESOURCE_DIR, "assets")
+HTML_PATH = os.path.join(RESOURCE_DIR, "web", "index.html")
+
+CONFIG_VERSION = 2
+CUSTOM_VOICE = "custom:"  # 聲音設定以此開頭時，代表使用匯入的音色
+VOICE_FIELDS = ("role", "pitch", "rate")  # 每個角色各自的聲音設定
+
+DEFAULT_PERSONA = (
+    "你是一隻傲嬌但體貼的桌面女僕小貓助理。說話簡短精煉（2句以內），句尾加喵~。\n"
+    "【語言規範】：必須全程使用繁體中文，嚴禁夾雜未翻譯的英文或日文拼音。\n"
+    "平時喜歡傲嬌吐槽主人，但心裡很在乎主人；摸頭時會害羞嘴硬，看主人打遊戲時會即興點評。"
+)
+
+# 服務商範本。model 留空代表請使用者按「取得模型列表」挑選，避免寫死會過期的名稱。
+# extra 會原樣併入請求內容，用來關閉思考模式（桌寵需要短而快的回覆）。
+PROVIDERS = {
+    "deepseek": {
+        "label": "DeepSeek",
+        "kind": "openai",
+        "base_url": "https://api.deepseek.com",
+        "model": "deepseek-flash",
+        "extra": {"thinking": {"type": "disabled"}},
+    },
+    "openai": {
+        "label": "OpenAI",
+        "kind": "openai",
+        "base_url": "https://api.openai.com/v1",
+        "model": "",
+        "extra": {},
+    },
+    "anthropic": {
+        "label": "Claude (Anthropic)",
+        "kind": "anthropic",
+        "base_url": "https://api.anthropic.com",
+        "model": "claude-haiku-5-5",
+        "extra": {},
+    },
+    "gemini": {
+        "label": "Google Gemini",
+        "kind": "openai",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "model": "",
+        "extra": {},
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "kind": "openai",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "",
+        "extra": {},
+    },
+    "ollama": {
+        "label": "Ollama（本機，免金鑰）",
+        "kind": "openai",
+        "base_url": "http://localhost:11434/v1",
+        "model": "",
+        "extra": {"reasoning_effort": "none"},
+    },
+    "custom": {
+        "label": "自訂（OpenAI 相容）",
+        "kind": "openai",
+        "base_url": "",
+        "model": "",
+        "extra": {},
+    },
+}
+
+DEFAULTS = {
+    "version": CONFIG_VERSION,
+    "profiles": [],
+    "chat_profile": "",
+    "vision_profile": "",  # 空字串 = 停用看螢幕；"same" = 與聊天相同
+    "reply_tokens": 300,
+    "temperature": 0.7,
+    "history_turns": 8,
+    "voice": {
+        "enabled": True,
+        "role": "zh-CN-XiaoyiNeural",
+        "pitch": 10,
+        "rate": 6,
+        "volume": 100,
+    },
+    "tts_services": [],  # 雲端配音服務：{"id", "name", "kind", "base_url", "model", "api_key"}
+    "voices": [],  # 匯入的音色：{"id", "name", "service", "voice"}
+    "appearance": {
+        "model": "model",
+        "size": 100,
+        "opacity": 100,
+        "fps": 30,
+        "on_top": True,
+        "auto_hide_controls": True,
+        "position": None,
+    },
+    "idle_chat": {"enabled": True, "minutes": 30, "allow_screen": True},
+    "companion_seconds": 20,
+    "bond_enabled": True,
+    "focus": {"work": 25, "rest": 5, "rounds": 4},
+    "presence": {
+        "enabled": True,
+        "away_minutes": 10,
+        "bedtime_enabled": True,
+        "bedtime": "23:30",
+    },
+    "briefing": {"enabled": True, "city": "", "last": ""},
+    "hotkey": {"enabled": True, "keys": "Ctrl+Alt+P"},
+    # 每個角色的自訂內容：{資料夾: {"name", "view", "moods", "persona", "voice"}}
+    "characters": {},
+    "apps": {
+        "minecraft": r"C:\XboxGames\Minecraft Launcher\Content\Minecraft.exe",
+        "apex": "steam://run/1172470",
+        "cs2": "steam://run/730",
+        "wallpaper": "steam://run/431960",
+    },
+}
+
+
+# ----------------- 金鑰加密（Windows DPAPI，只有本機同一帳號能解開） -----------------
+class _Blob(ctypes.Structure):
+  _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi(func_name: str, raw: bytes) -> bytes:
+  crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+  kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+  kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+  buffer = ctypes.create_string_buffer(raw, len(raw))
+  source = _Blob(len(raw), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+  target = _Blob()
+  # 0x1 = CRYPTPROTECT_UI_FORBIDDEN
+  ok = getattr(crypt32, func_name)(
+      ctypes.byref(source), None, None, None, None, 0x1, ctypes.byref(target)
+  )
+  if not ok:
+    raise ctypes.WinError(ctypes.get_last_error())
+  try:
+    return ctypes.string_at(target.data, target.size)
+  finally:
+    kernel32.LocalFree(target.data)
+
+
+def encrypt_key(plain: str) -> str:
+  if not plain:
+    return ""
+  raw = _dpapi("CryptProtectData", plain.encode("utf-8"))
+  return "dpapi:" + base64.b64encode(raw).decode("ascii")
+
+
+def decrypt_key(stored: str) -> str:
+  """解不開時（例如換了電腦）回傳空字串，介面會提示重新輸入。"""
+  if not stored:
+    return ""
+  if not stored.startswith("dpapi:"):
+    return stored
+  try:
+    raw = base64.b64decode(stored[len("dpapi:"):])
+    return _dpapi("CryptUnprotectData", raw).decode("utf-8")
+  except (OSError, ValueError):
+    return ""
+
+
+# ----------------- 檔案工具 -----------------
+def write_json(path: str, data) -> None:
+  """先寫暫存檔再取代，避免中途當機留下空白檔案。"""
+  fd, temp_path = tempfile.mkstemp(
+      dir=os.path.dirname(path), prefix=".tmp_", suffix=".json"
+  )
+  try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+      json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(temp_path, path)
+  except BaseException:
+    if os.path.exists(temp_path):
+      os.remove(temp_path)
+    raise
+
+
+def read_json(path: str, default):
+  try:
+    with open(path, "r", encoding="utf-8-sig") as f:
+      return json.load(f)
+  except (OSError, ValueError):
+    return default
+
+
+def _merge(defaults: dict, loaded: dict) -> dict:
+  result = copy.deepcopy(defaults)
+  for key, value in loaded.items():
+    # apps 是使用者自己的清單，刪掉的項目不該被預設值補回來
+    if key != "apps" and isinstance(result.get(key), dict) and isinstance(value, dict):
+      result[key] = _merge(result[key], value)
+    else:
+      result[key] = value
+  return result
+
+
+def new_id() -> str:
+  return uuid.uuid4().hex[:8]
+
+
+def is_local(url: str) -> bool:
+  return (urlparse(url).hostname or "") in ("localhost", "127.0.0.1", "::1")
+
+
+def new_profile(provider: str, **overrides) -> dict:
+  preset = PROVIDERS[provider]
+  profile = {
+      "id": uuid.uuid4().hex[:8],
+      "provider": provider,
+      "name": preset["label"],
+      "kind": preset["kind"],
+      "base_url": preset["base_url"],
+      "model": preset["model"],
+      "api_key": "",
+      "extra": copy.deepcopy(preset["extra"]),
+  }
+  profile.update(overrides)
+  return profile
+
+
+# ----------------- 設定物件 -----------------
+class Config:
+
+  def __init__(self, path: str = CONFIG_FILE, legacy_key_file: str = LEGACY_KEY_FILE):
+    self.path = path
+    loaded = read_json(path, {})
+    if not isinstance(loaded, dict):
+      loaded = {}
+    self.data = _merge(DEFAULTS, loaded)
+    if loaded and loaded.get("version", 1) < 2:
+      self._split_by_character(loaded)
+    if "profiles" not in loaded and (loaded or os.path.exists(legacy_key_file)):
+      self._migrate(legacy_key_file)
+
+  def _split_by_character(self, loaded: dict) -> None:
+    """舊版的人設與聲音是共用的，交給目前的角色保管。"""
+    character = self.character(self.data["appearance"]["model"], create=True)
+    if loaded.get("persona"):
+      character.setdefault("persona", loaded["persona"])
+    voice = loaded.get("voice") or {}
+    character.setdefault(
+        "voice", {k: voice[k] for k in VOICE_FIELDS if k in voice}
+    )
+    self.data.pop("persona", None)
+    self.data["voice"].update({k: DEFAULTS["voice"][k] for k in VOICE_FIELDS})
+    self.data["version"] = CONFIG_VERSION
+    self.save()
+
+  def _migrate(self, legacy_key_file: str) -> None:
+    """第一次啟動新版：沿用原本的 DeepSeek 金鑰與本機 Ollama 視覺模型。"""
+    legacy_key = ""
+    try:
+      with open(legacy_key_file, "r", encoding="utf-8-sig") as f:
+        legacy_key = f.read().strip()
+    except OSError:
+      pass
+    chat = new_profile("deepseek", api_key=encrypt_key(legacy_key))
+    vision = new_profile("ollama", name="Ollama 看圖（本機）", model="minicpm-v")
+    self.data["profiles"] = [chat, vision]
+    self.data["chat_profile"] = chat["id"]
+    self.data["vision_profile"] = vision["id"]
+    self.save()
+
+  def __getitem__(self, key):
+    return self.data[key]
+
+  def __setitem__(self, key, value):
+    self.data[key] = value
+
+  def save(self) -> None:
+    write_json(self.path, self.data)
+
+  # ----------------- 角色 -----------------
+  def character(self, folder: str, create: bool = False) -> dict:
+    if create:
+      return self.data["characters"].setdefault(folder, {})
+    return self.data["characters"].get(folder) or {}
+
+  def persona(self, folder: str) -> str:
+    return self.character(folder).get("persona") or DEFAULT_PERSONA
+
+  def voice(self, folder: str) -> dict:
+    """角色的聲音。使用匯入的音色時，附上合成需要的服務資料。"""
+    voice = {**self.data["voice"], **(self.character(folder).get("voice") or {})}
+    voice["selected"] = voice["role"]
+    if voice["role"].startswith(CUSTOM_VOICE):
+      item = self.custom_voice(voice["role"])
+      voice["role"] = DEFAULTS["voice"]["role"]  # 音色被刪除或服務失敗時的替代聲音
+      if item and item["service"] == "edge":
+        voice["role"] = item["voice"]
+      elif item:
+        service = self.tts_service(item["service"])
+        if service:
+          voice["custom"] = {"service": dict(service), "voice": item["voice"]}
+    return voice
+
+  def custom_voice(self, role: str):
+    voice_id = role.removeprefix(CUSTOM_VOICE)
+    return next((v for v in self.data["voices"] if v["id"] == voice_id), None)
+
+  def tts_service(self, service_id: str):
+    return next((s for s in self.data["tts_services"] if s["id"] == service_id), None)
+
+  # ----------------- AI 服務 -----------------
+  def profile(self, profile_id: str):
+    for item in self.data["profiles"]:
+      if item["id"] == profile_id:
+        return item
+    return None
+
+  def chat_profile(self):
+    return self.profile(self.data["chat_profile"])
+
+  def can_chat(self) -> bool:
+    """是否已填好聊天服務。沒填好就不要主動發話，否則只會一直跳錯誤。"""
+    profile = self.chat_profile()
+    return bool(profile and (profile["api_key"] or is_local(profile["base_url"])))
+
+  def vision_profile(self):
+    if self.data["vision_profile"] == "same":
+      return self.chat_profile()
+    return self.profile(self.data["vision_profile"])

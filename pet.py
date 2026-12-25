@@ -1,0 +1,65 @@
+"""AI 桌寵執行入口。
+
+執行：python pet.py
+"""
+
+import os
+import sys
+import tempfile
+
+# 一定要在建立 QApplication 之前匯入 QtWebEngine
+from PyQt6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
+from PyQt6.QtCore import QLockFile, QTimer
+from PyQt6.QtWidgets import QApplication, QMessageBox
+
+from petapp.brain import Brain
+from petapp.config import Config
+from petapp.panel import ControlPanel
+from petapp.pet_window import PetWindow
+from petapp.system import GlobalHotkey
+
+
+def main() -> int:
+  # 模型貼圖是本機檔案，WebGL 需要這個參數才能讀取
+  app = QApplication(sys.argv + ["--allow-file-access-from-files"])
+  app.setApplicationName("AI 桌寵")
+  app.setStyle("Fusion")
+  app.setQuitOnLastWindowClosed(False)
+
+  lock = QLockFile(os.path.join(tempfile.gettempdir(), "ai_pet.lock"))
+  if not lock.tryLock(100):
+    QMessageBox.information(None, "AI 桌寵", "桌寵已經在執行了，請看看桌面或系統匣。")
+    return 0
+
+  config = Config()
+  brain = Brain(config)
+  pet = PetWindow(brain)
+  hotkey = GlobalHotkey(app, pet.summon)
+
+  def apply_hotkey() -> bool:
+    keys = config["hotkey"]
+    return hotkey.set_keys(keys["keys"] if keys["enabled"] else "")
+
+  panel = ControlPanel(brain, pet.reset_position, apply_hotkey)
+  panel.pages["look"].update_hotkey()
+  pet.file_dropped.connect(panel.confirm_file)
+  pet.panel_requested.connect(panel.open)
+  brain.setup_needed.connect(lambda: panel.open("api"))
+  pet.show()
+  if not config.can_chat():
+    QTimer.singleShot(800, lambda: panel.open("api"))
+
+  code = app.exec()
+  panel.flush()
+  hotkey.close()
+  pet.tray.hide()
+  stopped = brain.close()
+  lock.unlock()
+  if not stopped:
+    # 麥克風等工作無法立即中斷；設定已存檔，直接結束以免卡住或閃退
+    os._exit(code)
+  return code
+
+
+if __name__ == "__main__":
+  sys.exit(main())

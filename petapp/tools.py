@@ -1,0 +1,299 @@
+"""AI 可以呼叫的電腦工具：開程式、開網頁、看螢幕、設提醒、查電腦狀態。"""
+
+import base64
+import ctypes
+from ctypes import wintypes
+import io
+import os
+from urllib.parse import urlparse
+import webbrowser
+
+from PIL import ImageGrab
+import psutil
+
+from .llm import LLMClient
+from .memory import REPEATS, first_due
+
+TOOLS = [
+    {
+        "name": "open_browser",
+        "description": "打開使用者的網頁瀏覽器，可指定網址（例如 YouTube、Google、巴哈姆特等）",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "要開啟的完整網址，未指定則使用 https://www.google.com",
+                }
+            },
+        },
+    },
+    {
+        "name": "open_application",
+        "description": "啟動電腦已安裝的軟體、遊戲或系統工具，如 Steam、Discord、Spotify、小算盤、工作管理員",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "app_name": {
+                    "type": "string",
+                    "description": "軟體或遊戲名稱，例如 steam, discord, 小算盤",
+                }
+            },
+            "required": ["app_name"],
+        },
+    },
+    {
+        "name": "look_at_screen",
+        "description": "截取使用者當前的電腦螢幕畫面並進行視覺分析。當主人問『看我螢幕』、『我在幹嘛』、『看這個』時呼叫此工具。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "focus_hint": {
+                    "type": "string",
+                    "description": "主人特別想看的焦點或問題（可為空）",
+                }
+            },
+        },
+    },
+    {
+        "name": "set_reminder",
+        "description": "設定提醒，時間到了會主動叫主人。『十分鐘後提醒我』填 minutes；『晚上八點叫我』『每天早上八點』『每週三下午三點』填 time，需要時加上 repeat 與 weekday。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "description": "提醒內容"},
+                "minutes": {"type": "number", "description": "幾分鐘後提醒"},
+                "time": {"type": "string", "description": "24 小時制時間，例如 20:00"},
+                "repeat": {
+                    "type": "string",
+                    "enum": ["once", "daily", "weekdays", "weekly"],
+                    "description": "重複方式，預設 once",
+                },
+                "weekday": {
+                    "type": "integer",
+                    "description": "repeat 為 weekly 時的星期，1 是週一，7 是週日",
+                },
+            },
+            "required": ["content"],
+        },
+    },
+    {
+        "name": "list_reminders",
+        "description": "列出主人目前還沒到時間的提醒事項",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "start_focus",
+        "description": "開始專注模式（番茄鐘），期間會安靜陪主人工作，時間到提醒休息。當主人說『我要專心工作』、『陪我讀書』時呼叫。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "minutes": {
+                    "type": "integer",
+                    "description": "每輪專注幾分鐘，主人沒說就不要填",
+                }
+            },
+        },
+    },
+    {
+        "name": "get_system_status",
+        "description": "獲取目前電腦的 CPU、記憶體使用率與電池電量",
+        "parameters": {"type": "object", "properties": {}},
+    },
+]
+
+SYSTEM_APPS = {
+    "notepad": "notepad.exe",
+    "記事本": "notepad.exe",
+    "calc": "calc.exe",
+    "calculator": "calc.exe",
+    "小算盤": "calc.exe",
+    "計算機": "calc.exe",
+    "taskmgr": "taskmgr.exe",
+    "工作管理員": "taskmgr.exe",
+    "explorer": "explorer.exe",
+    "檔案總管": "explorer.exe",
+    "cmd": "cmd.exe",
+    "spotify": "spotify:",
+    "discord": "discord:",
+    "steam": "steam://open/main",
+}
+
+VISION_SYSTEM = "你是畫面觀察助理，請用繁體中文簡短描述看到的內容。"
+
+
+# ----------------- 視窗與螢幕 -----------------
+def get_active_window():
+  """回傳 (視窗標題, 是否為桌寵自己的視窗)。"""
+  user32 = ctypes.windll.user32
+  user32.GetForegroundWindow.restype = wintypes.HWND
+  hwnd = wintypes.HWND(user32.GetForegroundWindow())
+  length = user32.GetWindowTextLengthW(hwnd)
+  title = ctypes.create_unicode_buffer(length + 1)
+  user32.GetWindowTextW(hwnd, title, length + 1)
+  pid = wintypes.DWORD()
+  user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+  return title.value, pid.value == os.getpid()
+
+
+def capture_screen(max_size=(1280, 720), quality=75):
+  """回傳 (base64 JPEG, 極小灰階縮圖)，縮圖用來判斷畫面有沒有變化。"""
+  shot = ImageGrab.grab().convert("RGB")
+  fingerprint = shot.resize((32, 18)).convert("L").tobytes()
+  shot.thumbnail(max_size)
+  buffer = io.BytesIO()
+  shot.save(buffer, format="JPEG", quality=quality)
+  return base64.b64encode(buffer.getvalue()).decode("ascii"), fingerprint
+
+
+def image_message(text: str, image: str) -> dict:
+  return {
+      "role": "user",
+      "content": [
+          {"type": "image", "data": image},
+          {"type": "text", "text": text},
+      ],
+  }
+
+
+# ----------------- 尋找已安裝的程式 -----------------
+def find_start_menu_app(name: str):
+  """在開始功能表找捷徑；只會開啟已安裝的程式，不執行任意指令。"""
+  if len(name) < 2:
+    return None
+  best = None
+  for root in (os.environ.get("ProgramData"), os.environ.get("APPDATA")):
+    if not root:
+      continue
+    menu = os.path.join(root, "Microsoft", "Windows", "Start Menu", "Programs")
+    for folder, _, files in os.walk(menu):
+      for filename in files:
+        stem, ext = os.path.splitext(filename)
+        title = stem.lower()
+        if ext.lower() not in (".lnk", ".url", ".appref-ms"):
+          continue
+        if name not in title or "uninstall" in title or "解除安裝" in title:
+          continue
+        # 名稱越短代表越接近使用者說的那個程式
+        if best is None or len(title) < len(best[0]):
+          best = (title, os.path.join(folder, filename))
+  return best[1] if best else None
+
+
+# ----------------- 工具執行 -----------------
+class ToolRunner:
+
+  def __init__(self, apps: dict, vision_profile, reminders, start_focus=None):
+    self.apps = dict(apps)
+    self.vision_profile = vision_profile
+    self.reminders = reminders
+    self.start_focus = start_focus
+
+  def definitions(self) -> list:
+    if self.vision_profile:
+      return TOOLS
+    return [t for t in TOOLS if t["name"] != "look_at_screen"]
+
+  def __call__(self, name: str, arguments: dict) -> str:
+    handler = {
+        "open_browser": self._open_browser,
+        "open_application": self._open_application,
+        "look_at_screen": self._look_at_screen,
+        "set_reminder": self._set_reminder,
+        "list_reminders": self._list_reminders,
+        "start_focus": self._start_focus,
+        "get_system_status": self._system_status,
+    }.get(name)
+    if handler is None:
+      return f"未知工具: {name}"
+    try:
+      return handler(arguments)
+    except Exception as e:  # 工具失敗要讓 AI 知道，而不是中斷整段對話
+      return f"執行失敗: {e}"
+
+  def _open_browser(self, arguments) -> str:
+    url = str(arguments.get("url") or "https://www.google.com").strip()
+    if "://" not in url:
+      url = "https://" + url
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+      return "執行失敗: 只能開啟 http 或 https 網址"
+    webbrowser.open(url)
+    return f"成功打開瀏覽器，網址: {url}"
+
+  def _open_application(self, arguments) -> str:
+    app = str(arguments.get("app_name") or "").lower().strip()
+    if not app:
+      return "執行失敗: 沒有指定程式名稱"
+    custom = {k.lower(): v for k, v in self.apps.items()}
+    target = custom.get(app) or SYSTEM_APPS.get(app)
+    if target is None:
+      target = next(
+          (v for k, v in custom.items() if k in app or (len(app) > 1 and app in k)),
+          None,
+      )
+    target = target or find_start_menu_app(app)
+    if target is None:
+      return f"找不到「{app}」。可以請主人到控制面板的「應用程式」頁加入它的路徑。"
+    os.startfile(target)
+    return f"已成功為主人啟動 {app}！"
+
+  def _look_at_screen(self, arguments) -> str:
+    if not self.vision_profile:
+      return "主人沒有開啟看螢幕的功能"
+    prompt = (
+        "請用繁體中文簡要觀察並描述這個電腦畫面。主人目前正在做什麼？"
+        "（例如在寫程式、看影片、打遊戲、聊天？）重點說明即可，50字以內。"
+    )
+    hint = str(arguments.get("focus_hint") or "").strip()
+    if hint:
+      prompt += f" 主人特別想問：{hint}"
+    image, _ = capture_screen()
+    seen = LLMClient(self.vision_profile).chat(
+        VISION_SYSTEM, [image_message(prompt, image)], max_tokens=300, temperature=0.3
+    )
+    return (
+        "【視覺感測回報】：你剛才瞥了一眼主人的螢幕，看到以下內容：『"
+        f"{seen.strip() or '畫面有些模糊，沒看清楚。'}』。"
+        "請根據你的人設向主人說出你的真實吐槽或評價。"
+    )
+
+  def _set_reminder(self, arguments) -> str:
+    content = str(arguments.get("content") or "")
+    clock = str(arguments.get("time") or "")
+    if not clock:
+      due = self.reminders.add(content, float(arguments.get("minutes") or 0))
+      return f"提醒已設定，會在 {due:%m/%d %H:%M} 通知主人"
+    repeat = str(arguments.get("repeat") or "").replace("once", "")
+    weekday = arguments.get("weekday")
+    due = first_due(clock, repeat, int(weekday) if weekday else None)
+    self.reminders.add_at(content, due, repeat)
+    label = f"（{REPEATS[repeat]}重複）" if repeat else ""
+    return f"提醒已設定，會在 {due:%m/%d %H:%M} 通知主人{label}"
+
+  def _list_reminders(self, arguments) -> str:
+    items = self.reminders.items()
+    if not items:
+      return "目前沒有任何提醒"
+    return "\n".join(
+        f"{i['due'].replace('T', ' ')[:16]}（{REPEATS[i['repeat']]}）{i['text']}"
+        for i in items
+    )
+
+  def _start_focus(self, arguments) -> str:
+    if not self.start_focus:
+      return "目前不能開始專注模式"
+    minutes = max(0, min(180, int(arguments.get("minutes") or 0)))
+    self.start_focus(minutes)
+    return "專注模式已開始，請用一句話幫主人加油"
+
+  def _system_status(self, arguments) -> str:
+    parts = [
+        f"CPU {psutil.cpu_percent(interval=0.5):.0f}%",
+        f"記憶體 {psutil.virtual_memory().percent:.0f}%",
+    ]
+    battery = psutil.sensors_battery()
+    if battery:
+      state = "充電中" if battery.power_plugged else "未接電源"
+      parts.append(f"電池 {battery.percent:.0f}%（{state}）")
+    return "、".join(parts)

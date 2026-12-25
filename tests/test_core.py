@@ -1,0 +1,641 @@
+"""核心邏輯測試，使用本機假伺服器，不會連到任何真正的 AI 服務。
+
+執行：python -m unittest discover tests
+"""
+
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from PIL import Image
+
+from petapp import llm, system, tts, weather
+from petapp.bond import DAILY_CAP, Bond
+from petapp.brain import is_bedtime
+from petapp.config import DEFAULTS, DEFAULT_PERSONA, Config, decrypt_key, encrypt_key
+from petapp.files import MAX_TEXT_CHARS, AttachmentError, load_attachment
+from petapp.live2d import (
+    BUILTIN,
+    ModelError,
+    build_model,
+    customize,
+    import_models,
+    list_characters,
+    list_models,
+)
+from petapp.llm import Cancelled, LLMClient, LLMError
+from petapp.memory import ReminderStore, first_due, parse_extracted
+from petapp.state import StateStore
+from petapp.text import clean_reply, speakable
+from petapp.tools import TOOLS, ToolRunner
+from petapp.voice import mouth_envelope
+
+
+class FakeServer:
+  """依序回傳預先準備的回應，並記下收到的請求。"""
+
+  def __init__(self, *replies):
+    self.requests = []
+    replies = list(replies)
+    outer = self
+
+    class Handler(BaseHTTPRequestHandler):
+
+      def log_message(self, *args):
+        pass
+
+      def do_GET(self):
+        self.do_POST()
+
+      def do_POST(self):
+        size = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(size) or b"null")
+        outer.requests.append((self.path, dict(self.headers), body))
+        status, events = replies.pop(0)
+        self.send_response(status)
+        self.end_headers()
+        if isinstance(events, bytes):
+          self.wfile.write(events)
+          return
+        if status != 200 or isinstance(events, dict):
+          self.wfile.write(json.dumps(events).encode())
+          return
+        for event in events:
+          if isinstance(event, float):
+            time.sleep(event)
+            continue
+          try:
+            self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+            self.wfile.flush()
+          except OSError:
+            return
+
+    self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    self.server.daemon_threads = True
+    self.url = f"http://127.0.0.1:{self.server.server_port}"
+    threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+  def close(self):
+    self.server.shutdown()
+    self.server.server_close()
+
+
+def openai_text(*parts, finish="stop"):
+  return [{"choices": [{"delta": {"content": p}}]} for p in parts] + [
+      {"choices": [{"delta": {}, "finish_reason": finish}]}
+  ]
+
+
+class LLMTest(unittest.TestCase):
+
+  def serve(self, *replies, **profile):
+    llm._quirks.clear()
+    server = FakeServer(*replies)
+    self.addCleanup(server.close)
+    data = {"kind": "openai", "base_url": server.url, "model": "m", "api_key": "k"}
+    data.update(profile)
+    return server, LLMClient(data)
+
+  def ask(self, client, **kwargs):
+    return client.chat("系統", [{"role": "user", "content": "嗨"}], **kwargs)
+
+  def test_openai_stream(self):
+    server, client = self.serve((200, openai_text("你", "好")))
+    seen = []
+    self.assertEqual(self.ask(client, on_text=seen.append), "你好")
+    self.assertEqual(seen, ["你", "你好"])
+    path, headers, body = server.requests[0]
+    self.assertEqual(path, "/chat/completions")
+    self.assertEqual(headers["Authorization"], "Bearer k")
+    self.assertEqual(body["messages"][0], {"role": "system", "content": "系統"})
+
+  def test_openai_tool_loop(self):
+    calls = [
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "a", "function": {"name": "set_reminder", "arguments": ""}}]}}]},
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": '{"minutes":'}}]}}]},
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": " 5}"}}]}, "finish_reason": "tool_calls"}]},
+    ]
+    server, client = self.serve((200, calls), (200, openai_text("好了")))
+    ran = []
+    reply = self.ask(client, tools=TOOLS, run_tool=lambda n, a: ran.append((n, a)) or "ok")
+    self.assertEqual(reply, "好了")
+    self.assertEqual(ran, [("set_reminder", {"minutes": 5})])
+    messages = server.requests[1][2]["messages"]
+    self.assertEqual(messages[-2]["tool_calls"][0]["id"], "a")
+    self.assertEqual(messages[-1], {"role": "tool", "tool_call_id": "a", "content": "ok"})
+
+  def test_tool_loop_is_bounded(self):
+    call = [{"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "a", "function": {"name": "x", "arguments": "{}"}}]},
+        "finish_reason": "tool_calls"}]}]
+    server, client = self.serve(*[(200, call)] * 5)
+    self.ask(client, tools=TOOLS, run_tool=lambda n, a: "ok")
+    self.assertEqual(len(server.requests), 5)
+    self.assertEqual(server.requests[-1][2]["tool_choice"], "none")
+
+  def test_anthropic_tool_loop_keeps_blocks(self):
+    first = [
+        {"type": "message_start", "message": {}},
+        {"type": "content_block_start", "index": 0,
+         "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
+        {"type": "content_block_delta", "index": 0,
+         "delta": {"type": "signature_delta", "signature": "sig"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1,
+         "content_block": {"type": "tool_use", "id": "t", "name": "open_browser", "input": {}}},
+        {"type": "content_block_delta", "index": 1,
+         "delta": {"type": "input_json_delta", "partial_json": '{"url": "a.com"}'}},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+    ]
+    second = [
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "開好了"}},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+    ]
+    server, client = self.serve((200, first), (200, second), kind="anthropic")
+    self.assertEqual(self.ask(client, tools=TOOLS, run_tool=lambda n, a: "ok"), "開好了")
+    path, headers, body = server.requests[0]
+    self.assertEqual(path, "/v1/messages")
+    self.assertEqual(headers["x-api-key"], "k")
+    self.assertNotIn("temperature", body)
+    self.assertIn("input_schema", body["tools"][0])
+    messages = server.requests[1][2]["messages"]
+    self.assertEqual(messages[1]["content"][0]["signature"], "sig")
+    self.assertEqual(messages[1]["content"][1]["input"], {"url": "a.com"})
+    self.assertEqual(messages[2]["content"][0]["tool_use_id"], "t")
+
+  def test_unsupported_parameters_are_learned(self):
+    server, client = self.serve(
+        (400, {"error": {"message": "Use 'max_completion_tokens' instead of 'max_tokens'"}}),
+        (400, {"error": {"message": "Unsupported value: 'temperature'"}}),
+        (200, openai_text("好")),
+        (200, openai_text("好")),
+    )
+    self.assertEqual(self.ask(client, max_tokens=99), "好")
+    self.ask(client, max_tokens=99)
+    body = server.requests[3][2]
+    self.assertEqual(body["max_completion_tokens"], 99)
+    self.assertNotIn("max_tokens", body)
+    self.assertNotIn("temperature", body)
+
+  def test_retry_when_thinking_uses_all_tokens(self):
+    server, client = self.serve(
+        (200, openai_text(finish="length")), (200, openai_text("好"))
+    )
+    self.assertEqual(self.ask(client, max_tokens=50), "好")
+    self.assertGreater(server.requests[1][2]["max_tokens"], 2000)
+
+  def test_errors_are_readable(self):
+    _, client = self.serve((401, {"error": {"message": "bad key"}}))
+    with self.assertRaisesRegex(LLMError, "金鑰無效"):
+      self.ask(client)
+    with self.assertRaisesRegex(LLMError, "還沒有設定 API 金鑰"):
+      self.ask(LLMClient({"base_url": "https://example.com", "model": "m"}))
+    with self.assertRaisesRegex(LLMError, "還沒有選擇模型"):
+      self.ask(LLMClient({"base_url": "http://localhost:1"}))
+    with self.assertRaisesRegex(LLMError, "Ollama"):
+      self.ask(LLMClient({"base_url": "http://127.0.0.1:1", "model": "m"}))
+
+  def test_cancel_interrupts_stream(self):
+    _, client = self.serve((200, openai_text("a") [:1] + [3.0] + openai_text("b")))
+    threading.Timer(0.4, client.cancel).start()
+    with self.assertRaises(Cancelled):
+      self.ask(client)
+
+  def test_list_models(self):
+    _, client = self.serve((200, {"data": [{"id": "models/b"}, {"id": "a"}]}))
+    self.assertEqual(client.list_models(), ["a", "b"])
+
+
+class VoiceTest(unittest.TestCase):
+
+  def serve(self, kind, *replies, key="secret", model="m"):
+    server = FakeServer(*replies)
+    self.addCleanup(server.close)
+    return server, {
+        "id": "s", "name": "測試", "kind": kind, "base_url": server.url, "model": model, "api_key": key,
+    }
+
+  def test_fish(self):
+    voice = "a" * 32
+    item = {
+        "_id": voice, "title": "貓娘", "type": "tts", "state": "trained", "source": "voice_design",
+        "samples": [{"audio": "https://x/a.mp3"}], "tags": ["cute"], "languages": ["zh"],
+    }
+    server, service = self.serve(
+        "fish", (200, b"mp3"), (200, item), (200, {"items": [item, {**item, "_id": "b", "dmca_taken_down": True}]}),
+        (200, {"items": []}),
+    )
+    self.assertEqual(tts.synthesize(service, voice, "你好", 300), b"mp3")
+    path, headers, body = server.requests[0]
+    self.assertEqual((path, headers["model"], headers["Authorization"]), ("/v1/tts", "m", "Bearer secret"))
+    self.assertEqual((body["reference_id"], body["prosody"]["speed"]), (voice, 2.0))
+    found = tts.resolve(service, f"https://fish.audio/zh-CN/m/{voice}/?x=1")
+    self.assertEqual((found["voice"], found["name"]), (voice, "貓娘"))
+    self.assertIn("原創設計", found["detail"])
+    self.assertEqual([i["voice"] for i in tts.search(service, "貓")], [voice])
+    with self.assertRaisesRegex(tts.TTSError, "看不出"):
+      tts.resolve(service, "https://fish.audio/")
+
+  def test_elevenlabs(self):
+    owner, voice = "f" * 64, "sB1b5zUrxQVAFl2PhZFp"
+    server, service = self.serve(
+        "elevenlabs", (200, b"mp3"), (200, {"voices": [{"voice_id": "mine", "name": "A"}]}),
+        (200, {"voices": [{"voice_id": voice, "name": "Alita", "public_owner_id": owner}]}),
+        (200, {"voice_id": "added"}),
+    )
+    tts.synthesize(service, voice, "嗨", 50)
+    path, headers, body = server.requests[0]
+    self.assertTrue(path.startswith(f"/v1/text-to-speech/{voice}?"))
+    self.assertEqual(headers["xi-api-key"], "secret")
+    self.assertNotIn("Authorization", headers)
+    self.assertEqual(body["voice_settings"]["speed"], 1.2)
+    mine, shared = tts.search(service, "x")
+    self.assertEqual(tts.adopt(service, mine)["voice"], "mine")
+    self.assertEqual(tts.adopt(service, shared)["voice"], "added")
+    self.assertEqual(server.requests[-1][0], f"/v1/voices/add/{owner}/{voice}")
+    link = tts.resolve(service, f"https://elevenlabs.io/app/voice-lab/share/{owner}/{voice}")
+    self.assertEqual((link["owner"], link["voice"]), (owner, voice))
+    with self.assertRaisesRegex(tts.TTSError, "看不出"):
+      tts.resolve(service, "../../v1/user")
+
+  def test_minimax(self):
+    name = "Chinese (Mandarin)_News_Anchor"
+    server, service = self.serve(
+        "minimax", (200, {"data": {"audio": b"mp3".hex()}, "base_resp": {"status_code": 0}}),
+        (200, {"base_resp": {"status_code": 1004, "status_msg": "bad"}}),
+        (200, {"data": None, "base_resp": {"status_code": 0}}),
+        (200, {"system_voice": [{"voice_id": name, "voice_name": "Anchor"}], "base_resp": {"status_code": 0}}),
+    )
+    self.assertEqual(tts.synthesize(service, name, "嗨", 0), b"mp3")
+    self.assertEqual(server.requests[0][2]["voice_setting"]["voice_id"], name)
+    with self.assertRaisesRegex(tts.TTSError, "金鑰無效"):
+      tts.synthesize(service, name, "嗨", 0)
+    with self.assertRaisesRegex(tts.TTSError, "沒有回傳聲音"):
+      tts.synthesize(service, name, "嗨", 0)
+    self.assertEqual(tts.search(service, "anchor")[0]["voice"], name)
+
+  def test_openai_compatible(self):
+    server, service = self.serve("openai", (200, b"mp3"), (404, {}), key="")
+    self.assertEqual(tts.synthesize(service, "alloy", "嗨", 0), b"mp3")  # 本機服務不需要金鑰
+    self.assertNotIn("Authorization", server.requests[0][1])
+    with self.assertRaisesRegex(tts.TTSError, "貼上音色"):
+      tts.search(service, "")
+    self.assertEqual(tts.resolve(service, "alloy")["voice"], "alloy")
+    server, service = self.serve(
+        "siliconflow", (200, {"result": [{"uri": "speech:me:a:b", "customName": "me"}]})
+    )
+    voices = tts.search(service, "")
+    self.assertEqual((voices[0]["voice"], voices[1]["voice"]), ("speech:me:a:b", "m:anna"))
+
+  def test_errors(self):
+    server, service = self.serve(
+        "fish", (401, {"message": "Invalid Token"}), (302, {}), (402, {"detail": {"message": "quota"}})
+    )
+    for message in ("金鑰無效.*Invalid Token", "302", "餘額不足.*quota"):
+      with self.assertRaisesRegex(tts.TTSError, message) as caught:
+        tts.synthesize(service, "v", "嗨", 0)
+      self.assertNotIn("secret", str(caught.exception))
+    remote = {**service, "base_url": "https://example.com", "api_key": ""}
+    with self.assertRaisesRegex(tts.TTSError, "請先填寫"):
+      tts.synthesize(remote, "v", "嗨", 0)
+    with self.assertRaisesRegex(tts.TTSError, "https"):
+      tts.synthesize({**service, "base_url": ""}, "v", "嗨", 0)
+    with self.assertRaisesRegex(tts.TTSError, "沒有可以試聽"):
+      tts.download_sample("file:///C:/x.mp3")
+
+
+class LegacyZipInfo(zipfile.ZipInfo):
+  """模擬舊壓縮軟體：檔名用本地編碼寫入，也不標示 UTF-8。"""
+
+  def _encodeFilenameFlags(self):
+    return self.raw_name, 0
+
+
+class LocalTest(unittest.TestCase):
+
+  def setUp(self):
+    folder = tempfile.TemporaryDirectory()
+    self.addCleanup(folder.cleanup)
+    self.folder = folder.name
+
+  def path(self, name):
+    return os.path.join(self.folder, name)
+
+  def test_key_encryption(self):
+    stored = encrypt_key("sk-test")
+    self.assertNotIn("sk-test", stored)
+    self.assertEqual(decrypt_key(stored), "sk-test")
+    self.assertEqual(decrypt_key("dpapi:broken"), "")
+
+  def test_migration_keeps_persona_and_key(self):
+    with open(self.path("config.json"), "w", encoding="utf-8") as f:
+      json.dump({
+          "persona": "芽衣",
+          "voice": {"role": "zh-TW-HsiaoYuNeural", "pitch": 9, "volume": 40},
+          "appearance": {"model": "fish"},
+      }, f)
+    with open(self.path("key.txt"), "w", encoding="utf-8") as f:
+      f.write("sk-old\n")
+    config = Config(self.path("config.json"), self.path("key.txt"))
+    self.assertEqual(config.persona("fish"), "芽衣")
+    self.assertEqual(config.persona("other"), DEFAULT_PERSONA)
+    self.assertEqual(config.voice("fish")["pitch"], 9)
+    self.assertEqual(config.voice("other")["pitch"], DEFAULTS["voice"]["pitch"])
+    self.assertEqual(config.voice("other")["volume"], 40)  # 音量是共用的
+    self.assertEqual(decrypt_key(config.chat_profile()["api_key"]), "sk-old")
+    with open(self.path("config.json"), encoding="utf-8") as f:
+      self.assertNotIn("sk-old", f.read())
+    config["profiles"] = []
+    config["apps"] = {}
+    config.save()
+    again = Config(self.path("config.json"), self.path("key.txt"))
+    self.assertEqual(again.persona("fish"), "芽衣")
+    self.assertEqual(again["profiles"], [])
+    self.assertEqual(again["apps"], {})
+
+  def test_fresh_install_has_no_service(self):
+    config = Config(self.path("new.json"), self.path("none.txt"))
+    self.assertEqual(config["profiles"], [])
+    self.assertFalse(config.can_chat())
+    config["profiles"] = [{"id": "a", "base_url": "https://x.com", "api_key": ""}]
+    config["chat_profile"] = "a"
+    self.assertFalse(config.can_chat())
+    config["profiles"][0]["base_url"] = "http://localhost:11434/v1"
+    self.assertTrue(config.can_chat())
+
+  def test_custom_voice(self):
+    config = Config(self.path("v.json"), self.path("none.txt"))
+    service = {"id": "s1", "name": "F", "kind": "fish", "base_url": "https://x", "model": "m", "api_key": ""}
+    config["tts_services"] = [service]
+    config["voices"] = [
+        {"id": "a", "name": "貓娘", "service": "s1", "voice": "id1"},
+        {"id": "b", "name": "七海", "service": "edge", "voice": "ja-JP-NanamiNeural"},
+    ]
+    for role, folder in (("custom:a", "x"), ("custom:b", "y"), ("custom:gone", "z")):
+      config.character(folder, create=True)["voice"] = {"role": role}
+    self.assertEqual(config.voice("x")["custom"], {"service": service, "voice": "id1"})
+    self.assertEqual(config.voice("y")["role"], "ja-JP-NanamiNeural")
+    self.assertNotIn("custom", config.voice("y"))
+    self.assertEqual(config.voice("z")["role"], DEFAULTS["voice"]["role"])  # 音色已刪除
+    config["tts_services"] = []
+    self.assertNotIn("custom", config.voice("x"))
+
+  def test_memory(self):
+    parsed, today = parse_extracted(
+        '好的 {"habits": ["a","b","c","d","e"], "notes": [], "today": " 聊了貓 "}'
+    )
+    self.assertEqual(len(parsed["habits"]), 4)
+    self.assertEqual(today, "聊了貓")
+    with self.assertRaises(ValueError):
+      parse_extracted('{"habits": [], "today": "x"}')
+
+  def test_state_is_separate_for_each_character(self):
+    store = StateStore(self.path("s.json"))
+    with open(self.path("memory.json"), "w", encoding="utf-8") as f:
+      json.dump({"habits": ["喝茶"]}, f)
+    store.adopt_legacy_memory("a", self.path("memory.json"))
+    self.assertEqual(store.get("a")["memory"]["habits"], ["喝茶"])
+    self.assertEqual(store.get("b")["memory"]["habits"], [])
+    for day in range(1, 10):
+      store.write_journal(store.get("a"), f"2026-01-0{day}", "x")
+    store.save()
+    again = StateStore(self.path("s.json"))
+    self.assertEqual(sorted(again.get("a")["journal"])[0], "2026-01-03")
+    self.assertEqual(again.get("a")["memory"]["habits"], ["喝茶"])
+    open(self.path("empty.json"), "w").close()  # 空白檔案不能讓程式壞掉
+    store.adopt_legacy_memory("c", self.path("empty.json"))
+    self.assertEqual(StateStore(self.path("empty.json")).get("c")["journal"], {})
+
+  def test_bond(self):
+    now = datetime(2026, 1, 1, 12)
+    bond = Bond({})
+    bond.settle(now)
+    for _ in range(50):
+      bond.react("chat", now)
+    self.assertEqual(bond.affinity, 20 + DAILY_CAP)
+    self.assertEqual(bond.mood, 100)
+    bond.data["affinity"] = 44
+    self.assertEqual(bond.react("chat", now + timedelta(days=1)), "親近")
+    level = bond.affinity
+    bond.react("head", now + timedelta(days=1, seconds=1))
+    bond.react("head", now + timedelta(days=1, seconds=5))  # 冷卻中不重複計算
+    self.assertEqual(bond.affinity, level + 1)
+    for _ in range(9):
+      bond.react("annoy", now + timedelta(days=1, seconds=9))
+    self.assertTrue(bond.is_sulking)
+    before = bond.affinity
+    bond.settle(now + timedelta(days=30))
+    self.assertEqual(bond.affinity, before - 5)
+
+  def test_reminders(self):
+    store = ReminderStore(self.path("r.json"))
+    store.add("喝水", 60)
+    store.add("現在", 0.0001)
+    time.sleep(0.05)
+    self.assertEqual([i["text"] for i in store.pop_due()], ["現在"])
+    self.assertEqual([i["text"] for i in ReminderStore(self.path("r.json")).items()], ["喝水"])
+    with self.assertRaises(ValueError):
+      store.add("x", -1)
+
+  def test_repeating_reminders(self):
+    friday = datetime(2026, 1, 2, 9)
+    self.assertEqual(first_due("08:00", "", now=friday), datetime(2026, 1, 3, 8))
+    self.assertEqual(first_due("08:00", "weekdays", now=friday), datetime(2026, 1, 5, 8))
+    self.assertEqual(first_due("08:00", "weekly", 5, friday), datetime(2026, 1, 9, 8))
+    self.assertEqual(first_due("10:00", "weekly", 5, friday), datetime(2026, 1, 2, 10))
+    with self.assertRaises(ValueError):
+      first_due("25:00")
+    store = ReminderStore(self.path("r.json"))
+    store.add_at("站立會議", datetime(2026, 1, 2, 10), "weekdays")
+    self.assertEqual(store.pop_due(friday), [])
+    self.assertEqual(len(store.pop_due(datetime(2026, 1, 13, 12))), 1)  # 補提醒一次就好
+    self.assertEqual(store.items()[0]["due"], "2026-01-14T10:00:00")
+
+  def test_reminder_tool(self):
+    store = ReminderStore(self.path("r.json"))
+    started = []
+    runner = ToolRunner({}, None, store, started.append)
+    self.assertIn("每天重複", runner("set_reminder", {"time": "08:00", "repeat": "daily", "content": "起床"}))
+    self.assertIn("每天）起床", runner("list_reminders", {}))
+    runner("start_focus", {"minutes": 40})
+    self.assertEqual(started, [40])
+
+  def test_bedtime(self):
+    for clock, bedtime, expected in (
+        ("23:29", "23:30", False), ("23:30", "23:30", True), ("03:00", "23:30", True),
+        ("05:00", "23:30", False), ("00:10", "00:30", False), ("00:40", "00:30", True),
+    ):
+      now = datetime.strptime(f"2026-01-01 {clock}", "%Y-%m-%d %H:%M")
+      self.assertEqual(is_bedtime(now, bedtime), expected, (clock, bedtime))
+
+  def test_hotkey_parsing(self):
+    self.assertEqual(system.parse_hotkey("Ctrl+Alt+P"), (3, ord("P")))
+    self.assertEqual(system.parse_hotkey("Meta+F12"), (8, 0x7B))
+    self.assertEqual(system.parse_hotkey("Ctrl+Space"), (2, 0x20))
+    for bad in ("", "P", "Shift+P", "Ctrl+?", "Ctrl+Alt+Del", "Ctrl+F99"):
+      self.assertIsNone(system.parse_hotkey(bad), bad)
+
+  def test_autostart(self):
+    with mock.patch.object(system, "RUN_NAME", "AI_Desktop_Pet_Test"):
+      self.assertFalse(system.autostart_enabled())
+      try:
+        system.set_autostart(True)
+        self.assertTrue(system.autostart_enabled())
+      finally:
+        system.set_autostart(False)
+      self.assertFalse(system.autostart_enabled())
+      system.set_autostart(False)  # 重複關閉不能出錯
+
+  def test_attachments(self):
+    def write(name, content):
+      with open(self.path(name), "wb") as f:
+        f.write(content)
+      return self.path(name)
+
+    self.assertEqual(load_attachment(write("a.txt", "你好，世界".encode("cp950"))).data, "你好，世界")
+    self.assertEqual(load_attachment(write("b.md", "\ufeff你好".encode("utf-8"))).data, "你好")
+    long = load_attachment(write("c.txt", b"x" * 30000))
+    self.assertEqual((len(long.data), long.truncated), (MAX_TEXT_CHARS, True))
+    Image.new("RGBA", (3000, 100)).save(self.path("d.png"))
+    self.assertEqual(load_attachment(self.path("d.png")).kind, "image")
+    for path, message in (
+        (write("e.pdf", b"%PDF\0\0"), "文字檔和圖片"), (write("f.txt", b"  "), "沒有文字"),
+        (write("g.png", b"nope"), "打不開"), (self.folder, "資料夾"),
+        (self.path("none.txt"), "讀不到"),
+    ):
+      with self.assertRaisesRegex(AttachmentError, message):
+        load_attachment(path)
+
+  def test_weather(self):
+    day = {
+        "weather_code": [61], "temperature_2m_max": [24.6], "temperature_2m_min": [18.2],
+        "precipitation_probability_max": [70],
+    }
+    with mock.patch.object(weather, "_get", return_value={"daily": day}) as get:
+      self.assertEqual(weather.fetch_weather("臺中市"), "台灣台中：小雨，18~25°C，降雨機率 70%")
+      self.assertEqual(get.call_count, 1)
+    with mock.patch.object(weather, "_get", return_value={}):
+      with self.assertRaisesRegex(weather.WeatherError, "找不到"):
+        weather.fetch_weather("不存在")
+
+  def test_builtin_character(self):
+    self.assertEqual(list(list_characters())[-1], BUILTIN)
+    self.assertTrue(build_model(BUILTIN)["builtin"])
+
+  def test_tools_reject_unsafe_input(self):
+    runner = ToolRunner({}, None, ReminderStore(self.path("r.json")))
+    self.assertIn("只能開啟", runner("open_browser", {"url": "file:///C:/Windows"}))
+    self.assertIn("找不到", runner("open_application", {"app_name": '" & calc & "'}))
+    self.assertNotIn("look_at_screen", [t["name"] for t in runner.definitions()])
+    self.assertIn("提醒已設定", runner("set_reminder", {"minutes": 5, "content": "休息"}))
+
+  def test_text(self):
+    self.assertEqual(clean_reply("<think>嗯</think>好喔[害羞]"), ("好喔", "shy"))
+    self.assertEqual(clean_reply("好喔[害", streaming=True)[0], "好喔")
+    self.assertEqual(clean_reply("<think>還在想", streaming=True)[0], "")
+    self.assertEqual(speakable("（臉紅）你好🐱 https://a.b/c"), "你好")
+    self.assertEqual(speakable("🐱"), "")
+
+  def test_mouth_envelope(self):
+    silent = b"\0\0" * 4410
+    loud = b"\x00\x40" * 4410
+    levels = mouth_envelope(silent + loud, 44100, 1)
+    self.assertEqual(len(levels), 4)
+    self.assertEqual((levels[0], levels[-1]), (0, 1.0))
+    self.assertEqual(mouth_envelope(b"", 44100, 2), [])
+
+  @unittest.skipUnless(
+      all(m in list_models() for m in ("model", "model_1", "model_2")), "需要作者自己的模型"
+  )
+  def test_models(self):
+    models = list_models()
+    self.assertIn("model", models)
+    fish = build_model("model")
+    self.assertEqual(fish["moods"]["shy"], "exp:脸红")
+    self.assertEqual(fish["eyeX"], "EyeBallX")
+    self.assertEqual(build_model("model_2")["mouth"], "ParamMouthOpen")
+    self.assertIn("TapBody", build_model("model_1")["motionGroups"])
+    custom = customize(fish, {"view": {"zoom": 150}, "moods": {"shy": "", "sad": "exp:不存在"}})
+    self.assertEqual(custom["view"], {"zoom": 150, "x": 0, "y": 0})
+    self.assertEqual(custom["moods"], {"angry": "exp:生气"})
+
+  def make_model(self, folder, name="小魚", **extra):
+    os.makedirs(os.path.join(folder, "表情"))
+    references = {"Moc": f"{name}.moc3", "Textures": ["貼圖#1.png"], "Physics": "missing.json"}
+    files = {
+        f"{name}.model3.json": json.dumps({"FileReferences": {**references, **extra}}).encode(),
+        f"{name}.moc3": b"MOC3....",
+        "貼圖#1.png": b"png",
+        "表情/哭哭.exp3.json": b"{}",
+        "setup.exe": b"MZ",
+    }
+    for path, content in files.items():
+      with open(os.path.join(folder, path), "wb") as f:
+        f.write(content)
+    return files
+
+  def test_import_folder(self):
+    web = self.path("web")
+    os.mkdir(web)
+    self.make_model(self.path("下載/內層"))
+    self.assertEqual(import_models(self.path("下載"), web), ["小魚"])
+    self.assertEqual(import_models(self.path("下載"), web), ["小魚_2"])
+    self.assertFalse(os.path.exists(os.path.join(web, "小魚", "setup.exe")))
+    data = build_model("小魚", web)
+    references = data["settings"]["FileReferences"]
+    self.assertNotIn("Physics", references)
+    self.assertIn("%231.png", references["Textures"][0])
+    self.assertEqual(data["moods"]["sad"], "exp:哭哭")
+    with self.assertRaisesRegex(ModelError, "已經在"):
+      import_models(os.path.join(web, "小魚"), web)
+
+  def test_import_zip_with_legacy_names(self):
+    web = self.path("web")
+    os.mkdir(web)
+    files = self.make_model(self.path("src"))
+    for encoding in ("gbk", "big5", "utf-8"):
+      path = self.path(encoding + ".zip")
+      with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("../../evil.json", "{}")
+        for name, content in files.items():
+          info = LegacyZipInfo(name.encode(encoding).decode("cp437"))
+          info.raw_name = name.encode(encoding)
+          archive.writestr(info, content)
+      folder = import_models(path, web)[0]
+      self.assertEqual(build_model(folder, web)["expressions"], ["哭哭"])
+    self.assertEqual(len(os.listdir(web)), 3)
+    self.assertFalse(os.path.exists(self.path("evil.json")))
+
+  def test_import_rejects_bad_models(self):
+    web = self.path("web")
+    os.mkdir(web)
+    self.make_model(self.path("a"), Textures=["../secret.png"])
+    self.make_model(self.path("b"), Moc="none.moc3")
+    os.mkdir(self.path("old"))
+    open(self.path("old/x.model.json"), "w").close()
+    open(self.path("bad.zip"), "w").close()
+    for name, message in (
+        ("a", "缺少檔案"), ("b", "缺少檔案"), ("old", "Cubism 2"),
+        ("bad.zip", "損壞"), ("x.rar", "解壓縮"),
+    ):
+      with self.assertRaisesRegex(ModelError, message):
+        import_models(self.path(name), web)
+    self.assertEqual(os.listdir(web), [])
+
+
+if __name__ == "__main__":
+  unittest.main()

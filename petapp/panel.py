@@ -1,0 +1,2042 @@
+"""控制面板：聊天、API 連線、人設、外觀、語音、互動、記憶、應用程式。
+
+所有設定變更後自動儲存，不需要另外按儲存。
+"""
+
+from datetime import datetime
+import json
+import os
+import time
+
+from PyQt6.QtCore import QEvent, QFile, QObject, Qt, QTime, QTimer
+from PyQt6.QtGui import QKeySequence
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QAbstractSpinBox,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QKeySequenceEdit,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QTimeEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import tts
+from .brain import Brain
+from .config import (
+    CUSTOM_VOICE,
+    DEFAULT_PERSONA,
+    MODEL_DIR,
+    PROVIDERS,
+    decrypt_key,
+    encrypt_key,
+    new_id,
+    new_profile,
+)
+from .live2d import (
+    BUILTIN,
+    DEFAULT_VIEW,
+    MOODS,
+    ModelError,
+    build_model,
+    customize,
+    import_models,
+    list_characters,
+    list_models,
+)
+from .llm import LLMClient, is_local
+from .memory import MEMORY_FIELDS, REPEATS, first_due
+from .system import autostart_enabled, set_autostart
+from .theme import MENU_STYLE, PANEL_STYLE
+from .voice import VOICES
+from .weather import WeatherError, fetch_weather
+from .workers import TaskWorker
+
+MAX_CHAT_ROWS = 200
+PREVIEW_LINE = "你好，今天也要好好休息喔。"
+
+
+# ----------------- 小工具 -----------------
+class WheelGuard(QObject):
+  """捲動頁面時，避免滑鼠剛好經過的滑桿或選單被改掉。"""
+
+  def eventFilter(self, watched, event):
+    if event.type() == QEvent.Type.Wheel and not watched.hasFocus():
+      event.ignore()
+      return True
+    return False
+
+
+def hint(text: str) -> QLabel:
+  label = QLabel(text, objectName="hint")
+  label.setWordWrap(True)
+  return label
+
+
+def section(text: str) -> QLabel:
+  return QLabel(text, objectName="section")
+
+
+def set_status(label: QLabel, text: str, state: str) -> None:
+  label.setText(text)
+  label.setProperty("state", state)
+  label.style().unpolish(label)
+  label.style().polish(label)
+
+
+def align_labels(root: QWidget) -> None:
+  """讓表單標籤和右邊的欄位垂直置中對齊。"""
+  for form in root.findChildren(QFormLayout):
+    for row in range(form.rowCount()):
+      label = form.itemAt(row, QFormLayout.ItemRole.LabelRole)
+      field = form.itemAt(row, QFormLayout.ItemRole.FieldRole)
+      if label and field and label.widget():
+        label.widget().setMinimumHeight(field.sizeHint().height())
+
+
+def button_row(*buttons) -> QHBoxLayout:
+  row = QHBoxLayout()
+  for button in buttons:
+    row.addWidget(button)
+  row.addStretch()
+  return row
+
+
+class Page(QWidget):
+  title = ""
+
+  def __init__(self, brain: Brain):
+    super().__init__(objectName="page")
+    self.brain = brain
+    self.config = brain.config
+    self.body = QVBoxLayout(self)
+    self.body.setContentsMargins(28, 22, 28, 22)
+    self.body.setSpacing(10)
+    self.body.addWidget(QLabel(self.title, objectName="title"))
+
+  def form(self) -> QFormLayout:
+    form = QFormLayout()
+    form.setHorizontalSpacing(18)
+    form.setVerticalSpacing(10)
+    form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+    self.body.addLayout(form)
+    return form
+
+  def refresh(self) -> None:
+    """每次切換到這一頁時呼叫。"""
+
+  def bind(self, group: str, key: str, after=None):
+    """產生一個把數值寫回設定並安排存檔的函式。"""
+
+    def apply(value):
+      (self.config[group] if group else self.config)[key] = value
+      self.brain.save_soon()
+      if after:
+        after()
+
+    return apply
+
+  def slider(self, value, low, high, suffix, apply) -> QWidget:
+    box = QWidget()
+    row = QHBoxLayout(box)
+    row.setContentsMargins(0, 0, 0, 0)
+    bar = QSlider(Qt.Orientation.Horizontal, minimum=low, maximum=high)
+    bar.setValue(int(value))
+    label = QLabel(f"{bar.value()}{suffix}")
+    label.setFixedWidth(54)
+    label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+    def changed(number):
+      label.setText(f"{number}{suffix}")
+      apply(number)
+
+    bar.valueChanged.connect(changed)
+    row.addWidget(bar)
+    row.addWidget(label)
+    return box
+
+  def checkbox(self, text, value, apply) -> QCheckBox:
+    box = QCheckBox(text)
+    box.setChecked(bool(value))
+    box.toggled.connect(apply)
+    return box
+
+  def spin(self, value, low, high, suffix, apply) -> QSpinBox:
+    box = QSpinBox(minimum=low, maximum=high)
+    box.setSuffix(suffix)
+    box.setValue(int(value))
+    box.valueChanged.connect(apply)
+    return box
+
+
+# ----------------- 聊天 -----------------
+class ChatPage(Page):
+  title = "聊天"
+
+  def __init__(self, brain):
+    super().__init__(brain)
+    self._pending = None
+
+    self.scroll = QScrollArea()
+    self.scroll.setWidgetResizable(True)
+    holder = QWidget(objectName="page")
+    self.rows = QVBoxLayout(holder)
+    self.rows.setContentsMargins(0, 0, 8, 0)
+    self.rows.setSpacing(8)
+    self.empty = hint("還沒有對話。在下面輸入訊息，或到桌面上摸摸牠。")
+    self.rows.addWidget(self.empty)
+    self.rows.addStretch()
+    self.scroll.setWidget(holder)
+    self.scroll.verticalScrollBar().rangeChanged.connect(
+        lambda _, bottom: self.scroll.verticalScrollBar().setValue(bottom)
+    )
+    self.body.addWidget(self.scroll, 1)
+
+    row = QHBoxLayout()
+    self.input = QLineEdit(placeholderText="輸入訊息，按 Enter 送出")
+    self.input.returnPressed.connect(self._send)
+    send = QPushButton("送出", objectName="primary")
+    send.clicked.connect(self._send)
+    clear = QPushButton("清空對話")
+    clear.clicked.connect(self._clear)
+    row.addWidget(self.input, 1)
+    row.addWidget(send)
+    row.addWidget(clear)
+    self.body.addLayout(row)
+
+    brain.user_said.connect(lambda text: self._add("mine", text))
+    brain.thinking.connect(self._on_thinking)
+    brain.partial.connect(self._on_partial)
+    brain.replied.connect(lambda text, _: self._finish("theirs", text))
+    brain.failed.connect(lambda text: self._finish("problem", text))
+    brain.reminder_due.connect(lambda text: self._add("theirs", f"⏰ 提醒：{text}"))
+    brain.focus_alert.connect(lambda text: self._add("theirs", text))
+    brain.character_changed.connect(self._on_character)
+
+  def refresh(self):
+    self.input.setFocus()
+
+  def _on_character(self):
+    self._discard_pending()
+    if self.rows.count() > 2:
+      label = hint(f"── 換成「{self.brain.character_name}」了 ──")
+      label.setWordWrap(False)
+      self.rows.insertWidget(self.rows.count() - 1, label, 0, Qt.AlignmentFlag.AlignHCenter)
+
+  def _send(self):
+    text = self.input.text()
+    self.input.clear()
+    self.brain.send(text)
+
+  def _add(self, kind, text) -> QLabel:
+    self.empty.hide()
+    label = QLabel(text, objectName=kind)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setWordWrap(True)
+    label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Minimum)
+    side = Qt.AlignmentFlag.AlignRight if kind == "mine" else Qt.AlignmentFlag.AlignLeft
+    self.rows.insertWidget(self.rows.count() - 1, label, 0, side)
+    self._fit(label)  # 要先放進版面套用樣式，量到的字寬才正確
+    if self.rows.count() > MAX_CHAT_ROWS + 2:
+      old = self.rows.takeAt(1).widget()
+      if old:
+        if old is self._pending:
+          self._pending = None
+        old.deleteLater()
+    return label
+
+  def _fit(self, label):
+    """自動換行的標籤預設會縮得很窄，依內容給它合適的寬度。"""
+    label.ensurePolished()
+    metrics = label.fontMetrics()
+    natural = max(metrics.horizontalAdvance(x) for x in label.text().split("\n")) + 30
+    label.setFixedWidth(min(natural, 430))
+
+  def _on_thinking(self, text):
+    self._discard_pending()
+    self._pending = self._add("theirs", text)
+
+  def _on_partial(self, text):
+    if self._pending:
+      self._pending.setText(text)
+      self._fit(self._pending)
+
+  def _finish(self, kind, text):
+    self._discard_pending()
+    self._add(kind, text)
+
+  def _discard_pending(self):
+    if self._pending:
+      self.rows.removeWidget(self._pending)
+      self._pending.hide()
+      self._pending.deleteLater()
+      self._pending = None
+
+  def _clear(self):
+    if self.brain.is_thinking:
+      return
+    self._pending = None
+    while self.rows.count() > 2:
+      self.rows.takeAt(1).widget().deleteLater()
+    self.empty.show()
+    self.brain.clear_history()
+
+
+# ----------------- API 連線 -----------------
+class ApiPage(Page):
+  title = "API 連線"
+
+  def __init__(self, brain):
+    super().__init__(brain)
+    self._loading = False
+    self._tasks = set()
+
+    self.body.addWidget(hint("新增你自己的 AI 服務，再選擇要用哪一個聊天。變更會自動儲存。"))
+
+    use = self.form()
+    self.chat_combo = QComboBox()
+    self.vision_combo = QComboBox()
+    self.chat_combo.activated.connect(self._save_usage)
+    self.vision_combo.activated.connect(self._save_usage)
+    use.addRow("聊天使用", self.chat_combo)
+    use.addRow("看螢幕使用", self.vision_combo)
+    self.vision_note = hint("")
+    use.addRow("", self.vision_note)
+
+    self.body.addWidget(section("我的服務"))
+    columns = QHBoxLayout()
+    columns.setSpacing(18)
+    left = QVBoxLayout()
+    self.list = QListWidget(objectName="list")
+    self.list.setFixedWidth(190)
+    self.list.currentRowChanged.connect(self._load_form)
+    self.add_button = QPushButton("新增服務")
+    menu = QMenu(self.add_button)
+    menu.setStyleSheet(MENU_STYLE)
+    for key, preset in PROVIDERS.items():
+      menu.addAction(preset["label"], lambda k=key: self._add_profile(k))
+    self.add_button.setMenu(menu)
+    self.remove_button = QPushButton("刪除")
+    self.remove_button.clicked.connect(self._remove_profile)
+    left.addWidget(self.list, 1)
+    left.addLayout(button_row(self.add_button, self.remove_button))
+    columns.addLayout(left)
+
+    self.editor = QWidget()
+    form = QFormLayout(self.editor)
+    form.setContentsMargins(0, 0, 0, 0)
+    form.setHorizontalSpacing(14)
+    form.setVerticalSpacing(9)
+    self.name = QLineEdit()
+    self.kind = QComboBox()
+    self.kind.addItem("OpenAI 相容格式", "openai")
+    self.kind.addItem("Claude 原生格式", "anthropic")
+    self.base_url = QLineEdit(placeholderText="https://...")
+    self.key = QLineEdit()
+    self.key.setEchoMode(QLineEdit.EchoMode.Password)
+    self.forget_key = QPushButton("移除")
+    self.forget_key.clicked.connect(self._forget_key)
+    key_row = QHBoxLayout()
+    key_row.addWidget(self.key, 1)
+    key_row.addWidget(self.forget_key)
+    self.model = QComboBox(editable=True)
+    self.model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+    self.model.lineEdit().setPlaceholderText("按右邊取得列表，或自行輸入")
+    self.fetch_button = QPushButton("取得列表")
+    self.fetch_button.clicked.connect(self._fetch_models)
+    model_row = QHBoxLayout()
+    model_row.addWidget(self.model, 1)
+    model_row.addWidget(self.fetch_button)
+    self.extra = QLineEdit(placeholderText="選填，JSON 格式")
+    self.extra.setToolTip("會原樣加入請求內容，例如關閉思考模式的參數")
+    form.addRow("名稱", self.name)
+    form.addRow("格式", self.kind)
+    form.addRow("Base URL", self.base_url)
+    form.addRow("API 金鑰", key_row)
+    form.addRow("模型", model_row)
+    form.addRow("額外參數", self.extra)
+    self.test_button = QPushButton("測試連線", objectName="primary")
+    self.test_button.clicked.connect(self._test)
+    form.addRow("", button_row(self.test_button))
+    self.status = QLabel()
+    self.status.setWordWrap(True)
+    self.status.setTextFormat(Qt.TextFormat.PlainText)
+    form.addRow("", self.status)
+    columns.addWidget(self.editor, 1)
+    self.body.addLayout(columns, 1)
+    self.body.addWidget(
+        hint("金鑰以 Windows 帳號加密後存在 config.json，只有這台電腦的你能解開。")
+    )
+
+    for field in (self.name, self.base_url, self.key, self.extra):
+      field.editingFinished.connect(self._save_form)
+    self.model.lineEdit().editingFinished.connect(self._save_form)
+    self.model.activated.connect(self._save_form)
+    self.kind.activated.connect(self._save_form)
+    self._reload_list(self.config["chat_profile"])
+
+  def _current(self):
+    row = self.list.currentRow()
+    profiles = self.config["profiles"]
+    return profiles[row] if 0 <= row < len(profiles) else None
+
+  def _reload_list(self, select_id=None):
+    self._loading = True
+    self.list.clear()
+    selected = 0
+    for i, profile in enumerate(self.config["profiles"]):
+      self.list.addItem(profile["name"])
+      if profile["id"] == select_id:
+        selected = i
+    self._loading = False
+    if self.config["profiles"]:
+      self.list.setCurrentRow(selected)
+    else:
+      self._load_form()
+    self._reload_usage()
+
+  def _reload_usage(self):
+    profiles = self.config["profiles"]
+    self.chat_combo.clear()
+    self.vision_combo.clear()
+    if not self.config.chat_profile():
+      self.chat_combo.addItem("請選擇", "")
+    self.vision_combo.addItem("不使用（關閉看螢幕與陪玩）", "")
+    self.vision_combo.addItem("與聊天相同（模型要看得懂圖片）", "same")
+    for profile in profiles:
+      label = f"{profile['name']} · {profile['model'] or '未選模型'}"
+      self.chat_combo.addItem(label, profile["id"])
+      self.vision_combo.addItem(label, profile["id"])
+    self.chat_combo.setCurrentIndex(
+        max(0, self.chat_combo.findData(self.config["chat_profile"]))
+    )
+    self.vision_combo.setCurrentIndex(
+        max(0, self.vision_combo.findData(self.config["vision_profile"]))
+    )
+    self._update_vision_note()
+
+  def _update_vision_note(self):
+    vision = self.config.vision_profile()
+    if not vision:
+      note = "桌寵不會擷取你的螢幕。"
+    elif is_local(vision["base_url"]):
+      note = "截圖只會交給這台電腦上的模型，不會傳到網路。"
+    else:
+      note = f"注意：看螢幕時，截圖會傳送到「{vision['name']}」的伺服器。"
+    self.vision_note.setText(note)
+
+  def _save_usage(self):
+    self.config["chat_profile"] = self.chat_combo.currentData() or ""
+    self.config["vision_profile"] = self.vision_combo.currentData() or ""
+    self.brain.save_soon()
+    self._update_vision_note()
+
+  def _load_form(self, _=None):
+    if self._loading:
+      return
+    profile = self._current()
+    self.editor.setEnabled(profile is not None)
+    self.remove_button.setEnabled(profile is not None)
+    set_status(self.status, "", "busy")
+    self._loading = True
+    profile = profile or {}
+    self.name.setText(profile.get("name", ""))
+    self.kind.setCurrentIndex(max(0, self.kind.findData(profile.get("kind"))))
+    self.base_url.setText(profile.get("base_url", ""))
+    self.model.clear()
+    self.model.setEditText(profile.get("model", ""))
+    extra = profile.get("extra")
+    self.extra.setText(json.dumps(extra, ensure_ascii=False) if extra else "")
+    self._show_key_state(profile)
+    self._loading = False
+
+  def _show_key_state(self, profile):
+    self.key.clear()
+    stored = profile.get("api_key", "")
+    readable = bool(decrypt_key(stored))
+    self.forget_key.setEnabled(bool(stored))
+    if readable:
+      text = "已儲存，輸入新的金鑰即可取代"
+    elif stored:
+      text = "無法解密（可能換過電腦），請重新輸入"
+    elif is_local(profile.get("base_url", "")):
+      text = "本機服務不需要金鑰"
+    else:
+      text = "貼上你的 API 金鑰"
+    self.key.setPlaceholderText(text)
+
+  def _save_form(self, _=None) -> bool:
+    profile = self._current()
+    if self._loading or profile is None:
+      return False
+    ok = True
+    raw_extra = self.extra.text().strip()
+    try:
+      extra = json.loads(raw_extra) if raw_extra else {}
+      if not isinstance(extra, dict):
+        raise ValueError
+      profile["extra"] = extra
+    except ValueError:
+      set_status(self.status, '額外參數不是有效的 JSON 物件，例如 {"top_p": 0.9}', "bad")
+      ok = False
+    profile["name"] = self.name.text().strip() or "未命名"
+    profile["kind"] = self.kind.currentData()
+    profile["base_url"] = self.base_url.text().strip()
+    profile["model"] = self.model.currentText().strip()
+    new_key = self.key.text().strip()
+    if new_key:
+      profile["api_key"] = encrypt_key(new_key)
+      self._show_key_state(profile)
+    self.list.currentItem().setText(profile["name"])
+    self._reload_usage()
+    self.brain.save_soon()
+    if ok and profile["base_url"].startswith("http://") and not is_local(profile["base_url"]):
+      set_status(self.status, "這個網址沒有加密（http），金鑰與對話可能被攔截", "bad")
+    return ok
+
+  def _forget_key(self):
+    profile = self._current()
+    if profile:
+      profile["api_key"] = ""
+      self._show_key_state(profile)
+      self.brain.save_soon()
+
+  def _add_profile(self, provider):
+    profile = new_profile(provider)
+    self.config["profiles"].append(profile)
+    if not self.config.chat_profile():
+      self.config["chat_profile"] = profile["id"]
+    self.brain.save_soon()
+    self._reload_list(profile["id"])
+    (self.base_url if provider == "custom" else self.key).setFocus()
+
+  def _remove_profile(self):
+    profile = self._current()
+    if not profile:
+      return
+    answer = QMessageBox.question(
+        self, "刪除服務", f"確定要刪除「{profile['name']}」和它的金鑰嗎？"
+    )
+    if answer != QMessageBox.StandardButton.Yes:
+      return
+    self.config["profiles"].remove(profile)
+    for key in ("chat_profile", "vision_profile"):
+      if self.config[key] == profile["id"]:
+        self.config[key] = ""
+    self.brain.save_soon()
+    self._reload_list()
+
+  def _run(self, busy_text, function, on_done):
+    if not self._save_form():
+      return
+    profile = dict(self._current())
+    set_status(self.status, busy_text, "busy")
+    self.test_button.setEnabled(False)
+    self.fetch_button.setEnabled(False)
+    task = TaskWorker(lambda: function(profile))
+    self._tasks.add(task)
+
+    def still_here():
+      current = self._current()
+      return current is not None and current["id"] == profile["id"]
+
+    def finished():
+      self._tasks.discard(task)
+      self.test_button.setEnabled(True)
+      self.fetch_button.setEnabled(True)
+
+    task.succeeded.connect(lambda result: still_here() and on_done(result))
+    task.failed.connect(
+        lambda message: still_here() and set_status(self.status, message, "bad")
+    )
+    task.finished.connect(finished)
+    task.start()
+
+  def _fetch_models(self):
+    def done(models):
+      text = self.model.currentText()
+      self.model.clear()
+      self.model.addItems(models)
+      self.model.setEditText(text)
+      set_status(self.status, f"找到 {len(models)} 個模型，請從選單挑選", "good")
+      self.model.showPopup()
+
+    self._run("正在取得模型列表...", lambda p: LLMClient(p).list_models(), done)
+
+  def _test(self):
+    def check(profile):
+      started = time.monotonic()
+      reply = LLMClient(profile).chat(
+          "你是連線測試助理，請用繁體中文簡短回覆。",
+          [{"role": "user", "content": "請打一聲招呼，10 個字以內。"}],
+          max_tokens=60,
+      )
+      return reply.strip(), time.monotonic() - started
+
+    def done(result):
+      reply, seconds = result
+      set_status(self.status, f"連線成功（{seconds:.1f} 秒）：{reply[:80]}", "good")
+
+    self._run("正在測試...", check, done)
+
+
+# ----------------- 角色與人設 -----------------
+class PersonaPage(Page):
+  title = "角色人設"
+
+  def __init__(self, brain):
+    super().__init__(brain)
+    self._loading = False
+    self.owner = hint("")
+    self.body.addWidget(self.owner)
+    self.text = QTextEdit(acceptRichText=False)
+    self.text.textChanged.connect(self._changed)
+    self.body.addWidget(self.text, 1)
+    reset = QPushButton("換回預設人設")
+    reset.clicked.connect(self._reset)
+    self.body.addLayout(button_row(reset))
+
+    self.body.addWidget(section("回覆方式（所有角色共用）"))
+    form = self.form()
+    form.addRow(
+        "回覆長度上限",
+        self.spin(self.config["reply_tokens"], 50, 4000, " tokens", self.bind("", "reply_tokens")),
+    )
+    temperature = QDoubleSpinBox(minimum=0.0, maximum=2.0, singleStep=0.1, decimals=1)
+    temperature.setValue(float(self.config["temperature"]))
+    temperature.setToolTip("越高越活潑多變，越低越穩定。Claude 不使用這個設定。")
+    temperature.valueChanged.connect(
+        lambda value: self.bind("", "temperature")(round(value, 1))
+    )
+    form.addRow("創意程度", temperature)
+    form.addRow(
+        "記得最近幾輪對話",
+        self.spin(self.config["history_turns"], 1, 50, " 輪", self.bind("", "history_turns")),
+    )
+    brain.character_changed.connect(self.refresh)
+
+  def refresh(self):
+    self._loading = True
+    self.owner.setText(
+        f"正在編輯「{self.brain.character_name}」的人設，每個角色各自獨立。"
+        "描述個性、說話方式和對你的稱呼，下一句對話就會生效。"
+    )
+    persona = self.config.persona(self.brain.folder)
+    if self.text.toPlainText().strip() != persona:
+      self.text.setPlainText(persona)
+    self._loading = False
+
+  def _changed(self):
+    if not self._loading:
+      character = self.config.character(self.brain.folder, create=True)
+      character["persona"] = self.text.toPlainText().strip()
+      self.brain.save_soon()
+
+  def _reset(self):
+    answer = QMessageBox.question(self, "換回預設人設", "目前的人設文字會被取代，確定嗎？")
+    if answer == QMessageBox.StandardButton.Yes:
+      self.text.setPlainText(DEFAULT_PERSONA)
+
+
+# ----------------- 外觀 -----------------
+class LookPage(Page):
+  title = "外觀與啟動"
+
+  def __init__(self, brain, reset_position, apply_hotkey):
+    super().__init__(brain)
+    look = self.config["appearance"]
+    changed = brain.appearance_changed.emit
+    form = self.form()
+    form.addRow(
+        "大小", self.slider(look["size"], 60, 250, "%", self.bind("appearance", "size", changed))
+    )
+    form.addRow(
+        "不透明度",
+        self.slider(look["opacity"], 30, 100, "%", self.bind("appearance", "opacity", changed)),
+    )
+    fps = QComboBox()
+    for value, label in ((15, "15（最省電）"), (30, "30（建議）"), (60, "60（最流暢）")):
+      fps.addItem(label, value)
+    fps.setCurrentIndex(max(0, fps.findData(look["fps"])))
+    fps.activated.connect(
+        lambda: self.bind("appearance", "fps", changed)(fps.currentData())
+    )
+    form.addRow("每秒畫面數", fps)
+    self.body.addWidget(
+        self.checkbox("永遠顯示在最上層", look["on_top"], self.bind("appearance", "on_top", changed))
+    )
+    self.body.addWidget(
+        self.checkbox(
+            "滑鼠移開時隱藏按鈕與輸入列",
+            look["auto_hide_controls"],
+            self.bind("appearance", "auto_hide_controls", changed),
+        )
+    )
+    reset = QPushButton("移回右下角")
+    reset.clicked.connect(reset_position)
+    self.body.addLayout(button_row(reset))
+
+    self.body.addWidget(section("快捷鍵"))
+    hotkey = self.config["hotkey"]
+    self._apply_hotkey = apply_hotkey
+    self.body.addWidget(
+        self.checkbox(
+            "在任何程式中按快捷鍵叫出輸入框",
+            hotkey["enabled"],
+            self.bind("hotkey", "enabled", self.update_hotkey),
+        )
+    )
+    form = self.form()
+    self.keys = QKeySequenceEdit(QKeySequence(hotkey["keys"]))
+    self.keys.setMaximumSequenceLength(1)
+    self.keys.editingFinished.connect(self._set_keys)
+    form.addRow("按鍵", self.keys)
+    self.hotkey_status = QLabel()
+    form.addRow("", self.hotkey_status)
+
+    self.body.addWidget(section("啟動"))
+    self.autostart = QCheckBox("開機時自動啟動桌寵")
+    self.autostart.clicked.connect(self._set_autostart)
+    self.body.addWidget(self.autostart)
+    self.autostart_status = QLabel()
+    self.body.addWidget(self.autostart_status)
+    self.body.addStretch()
+
+  def refresh(self):
+    self.autostart.setChecked(autostart_enabled())
+
+  def _set_keys(self):
+    self.config["hotkey"]["keys"] = self.keys.keySequence().toString()
+    self.brain.save_soon()
+    self.update_hotkey()
+
+  def update_hotkey(self):
+    ok = self._apply_hotkey()
+    text = "" if ok else "這個組合不能用，請換一個（要包含 Ctrl、Alt 或 Win，且沒被其他程式占用）"
+    set_status(self.hotkey_status, text, "bad")
+
+  def _set_autostart(self, enabled):
+    try:
+      set_autostart(enabled)
+      set_status(self.autostart_status, "", "good")
+    except OSError as e:
+      set_status(self.autostart_status, f"設定失敗：{e.strerror or e}", "bad")
+    self.refresh()
+
+
+# ----------------- Live2D 角色 -----------------
+class CharacterPage(Page):
+  title = "Live2D 角色"
+
+  def __init__(self, brain):
+    super().__init__(brain)
+    self._loading = False
+    self._task = None
+    self._data = None
+    self._unverified = None  # 剛匯入、還沒確認能不能顯示的角色
+    self.setAcceptDrops(True)
+    self.body.addWidget(
+        hint("匯入你自己的 Live2D 模型（Cubism 3 以上），也可以把資料夾或 ZIP 直接拖進這一頁。")
+    )
+
+    columns = QHBoxLayout()
+    columns.setSpacing(18)
+    left = QVBoxLayout()
+    self.list = QListWidget(objectName="list")
+    self.list.setFixedWidth(200)
+    self.list.currentItemChanged.connect(self._select)
+    self.import_button = QPushButton("匯入角色", objectName="primary")
+    menu = QMenu(self.import_button)
+    menu.setStyleSheet(MENU_STYLE)
+    menu.addAction("從資料夾...", self._import_folder)
+    menu.addAction("從 ZIP 檔...", self._import_zip)
+    self.import_button.setMenu(menu)
+    self.remove_button = QPushButton("刪除")
+    self.remove_button.clicked.connect(self._remove)
+    left.addWidget(self.list, 1)
+    left.addLayout(button_row(self.import_button, self.remove_button))
+    columns.addLayout(left)
+
+    self.editor = QWidget()
+    right = QVBoxLayout(self.editor)
+    right.setContentsMargins(0, 0, 0, 0)
+    right.setSpacing(9)
+    form = self._form(right)
+    self.name = QLineEdit()
+    self.name.editingFinished.connect(self._rename)
+    form.addRow("名稱", self.name)
+
+    right.addWidget(section("構圖"))
+    form = self._form(right)
+    self.bars = {}
+    for key, label, low, high in (
+        ("zoom", "縮放", 40, 400),
+        ("x", "左右", -100, 100),
+        ("y", "上下", -100, 200),
+    ):
+      box = self.slider(DEFAULT_VIEW[key], low, high, "%", lambda v, k=key: self._set_view(k, v))
+      self.bars[key] = box.findChild(QSlider)
+      form.addRow(label, box)
+
+    right.addWidget(section("情緒對應"))
+    form = self._form(right)
+    self.moods = {}
+    for mood, label in MOODS.items():
+      combo = QComboBox()
+      combo.activated.connect(lambda _, m=mood: self._set_mood(m))
+      preview = QPushButton("試看")
+      preview.clicked.connect(lambda _, m=mood: self._preview(m))
+      row = QHBoxLayout()
+      row.addWidget(combo, 1)
+      row.addWidget(preview)
+      self.moods[mood] = (combo, preview)
+      form.addRow(label, row)
+    reset = QPushButton("還原名稱、構圖與情緒")
+    reset.clicked.connect(self._reset)
+    right.addLayout(button_row(reset))
+    right.addStretch()
+    columns.addWidget(self.editor, 1)
+    self.body.addLayout(columns, 1)
+
+    self.status = QLabel()
+    self.status.setWordWrap(True)
+    self.status.setTextFormat(Qt.TextFormat.PlainText)
+    self.body.addWidget(self.status)
+    brain.model_loaded.connect(self._on_loaded)
+    brain.model_failed.connect(self._on_failed)
+
+  @staticmethod
+  def _form(parent) -> QFormLayout:
+    form = QFormLayout()
+    form.setHorizontalSpacing(14)
+    form.setVerticalSpacing(7)
+    parent.addLayout(form)
+    return form
+
+  # ----------------- 清單 -----------------
+  @property
+  def _current(self) -> str:
+    return self.brain.folder
+
+  def _custom(self, create: bool = False) -> dict:
+    return self.config.character(self._current, create)
+
+  def refresh(self):
+    self._loading = True
+    self.list.clear()
+    for folder, name in list_characters().items():
+      item = QListWidgetItem(self.config.character(folder).get("name") or name)
+      item.setData(Qt.ItemDataRole.UserRole, folder)
+      self.list.addItem(item)
+      if folder == self._current:
+        self.list.setCurrentItem(item)
+    self._loading = False
+    self._load_editor()
+
+  def _select(self, item, _=None):
+    if self._loading or item is None:
+      return
+    set_status(self.status, "", "busy")
+    self.brain.select_character(item.data(Qt.ItemDataRole.UserRole))
+    self._load_editor()
+
+  def _on_loaded(self):
+    if self._unverified == self._current:
+      self._unverified = None
+
+  def _on_failed(self, message):
+    folder, self._unverified = self._unverified, None
+    if folder and folder != self._current:
+      # 檔案齊全但顯示不出來：撤銷匯入，否則壞掉的角色會一直留在清單
+      if self._trash(folder):
+        message = "匯入失敗：這個模型無法顯示，可能已損壞或版本不支援"
+    self.refresh()
+    set_status(self.status, message, "bad")
+
+  def _load_editor(self):
+    item = self.list.currentItem()
+    self._data = None
+    if item:
+      try:
+        self._data = build_model(self._current)
+      except (ModelError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass  # 載入失敗的訊息由桌寵視窗統一回報
+    self.editor.setEnabled(self._data is not None)
+    self.remove_button.setEnabled(item is not None and self._current != BUILTIN)
+    if self._data is None:
+      return
+    data = customize(self._data, self._custom())
+    self._loading = True
+    builtin = self._current == BUILTIN  # 內建角色的表情是程式畫的，不需要對應
+    self.name.setText(item.text())
+    for key, bar in self.bars.items():
+      bar.setValue(int(data["view"][key]))
+    for mood, (combo, preview) in self.moods.items():
+      combo.clear()
+      fallback = "隨機動作" if self._data["motionGroups"] else "不使用"
+      combo.addItem("內建表情" if builtin else fallback, "")
+      combo.setEnabled(not builtin)
+      for name in self._data["expressions"]:
+        combo.addItem(f"表情 · {name}", f"exp:{name}")
+      for name in self._data["motionGroups"]:
+        combo.addItem(f"動作 · {name}", f"motion:{name}")
+      combo.setCurrentIndex(max(0, combo.findData(data["moods"].get(mood, ""))))
+      preview.setEnabled(bool(combo.currentData()))
+    self._loading = False
+
+  # ----------------- 調整 -----------------
+  def _changed(self):
+    self.brain.save_soon()
+    self.brain.appearance_changed.emit()
+
+  def _rename(self):
+    item, name = self.list.currentItem(), self.name.text().strip()
+    if self._data is None or item is None:
+      return
+    if name:
+      self._custom(create=True)["name"] = name
+    else:
+      self._custom().pop("name", None)
+      name = list_characters()[self._current]
+      self.name.setText(name)
+    item.setText(name)
+    self.brain.save_soon()
+
+  def _set_view(self, key, value):
+    if not self._loading:
+      self._custom(create=True).setdefault("view", {})[key] = value
+      self._changed()
+
+  def _set_mood(self, mood):
+    combo, preview = self.moods[mood]
+    effect = combo.currentData()
+    self._custom(create=True).setdefault("moods", {})[mood] = effect
+    preview.setEnabled(bool(effect))
+    self._changed()
+    if effect:
+      self._preview(mood)
+
+  def _preview(self, mood):
+    self.brain.effect_requested.emit(self.moods[mood][0].currentData())
+
+  def _reset(self):
+    # 人設與聲音在別的頁面，這裡只還原這一頁的內容
+    for key in ("name", "view", "moods"):
+      self._custom().pop(key, None)
+    self.refresh()
+    self._changed()
+
+  # ----------------- 匯入與刪除 -----------------
+  def _import_folder(self):
+    path = QFileDialog.getExistingDirectory(self, "選擇 Live2D 模型資料夾")
+    if path:
+      self.import_path(path)
+
+  def _import_zip(self):
+    path, _ = QFileDialog.getOpenFileName(self, "選擇 Live2D 模型 ZIP", "", "ZIP 壓縮檔 (*.zip)")
+    if path:
+      self.import_path(path)
+
+  def dragEnterEvent(self, event):
+    if any(url.isLocalFile() for url in event.mimeData().urls()):
+      event.acceptProposedAction()
+
+  def dropEvent(self, event):
+    paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+    if paths:
+      event.acceptProposedAction()
+      self.import_path(paths[0])
+
+  def import_path(self, path):
+    if self._task:
+      return
+    set_status(self.status, "正在匯入...", "busy")
+    self.import_button.setEnabled(False)
+
+    def work():
+      try:
+        return import_models(path)
+      except ModelError as e:
+        return e
+
+    self._task = TaskWorker(work)
+    self._task.succeeded.connect(self._on_imported)
+    self._task.failed.connect(lambda text: set_status(self.status, f"匯入失敗：{text}", "bad"))
+    self._task.finished.connect(self._on_import_done)
+    self._task.start()
+
+  def _on_imported(self, result):
+    if isinstance(result, ModelError):
+      set_status(self.status, f"匯入失敗：{result}", "bad")
+      return
+    characters, models = self.config["characters"], list_models()
+    for folder in result:
+      used = {
+          (characters.get(f) or {}).get("name") or name
+          for f, name in models.items()
+          if f != folder
+      }
+      name, number = models[folder], 2
+      while name in used:
+        name, number = f"{models[folder]} ({number})", number + 1
+      if number > 2:
+        characters.setdefault(folder, {})["name"] = name
+    self._unverified = result[0]
+    self.brain.select_character(result[0])
+    self.refresh()
+    count = f"{len(result)} 個角色" if len(result) > 1 else f"「{self.list.currentItem().text()}」"
+    set_status(self.status, f"已匯入{count}。", "good")
+    self._changed()
+
+  def _on_import_done(self):
+    self._task = None
+    self.import_button.setEnabled(True)
+
+  def _trash(self, folder) -> bool:
+    # PyQt 的靜態版本會回傳 (是否成功, 回收筒路徑)
+    if not QFile.moveToTrash(os.path.join(MODEL_DIR, folder))[0]:
+      return False
+    self.brain.forget_character(folder)
+    return True
+
+  def _remove(self):
+    item = self.list.currentItem()
+    if item is None or self._current == BUILTIN:
+      return
+    folder, name = item.data(Qt.ItemDataRole.UserRole), item.text()
+    answer = QMessageBox.question(
+        self, "刪除角色", f"確定要刪除「{name}」嗎？模型檔案會移到資源回收筒，"
+        "牠的人設、記憶和好感度會一起刪除，無法復原。"
+    )
+    if answer != QMessageBox.StandardButton.Yes:
+      return
+    if not self._trash(folder):
+      set_status(self.status, "刪除失敗，檔案可能正在使用中", "bad")
+      return
+    self.brain.select_character(next(iter(list_characters())))
+    self.refresh()
+    set_status(self.status, f"已刪除「{name}」。", "good")
+
+
+# ----------------- 語音 -----------------
+class VoicePage(Page):
+  title = "語音"
+
+  def __init__(self, brain):
+    super().__init__(brain)
+    self._loading = False
+    self.enabled = self.checkbox(
+        "朗讀回覆", self.config["voice"]["enabled"], self._set_enabled
+    )
+    self.body.addWidget(self.enabled)
+    form = self.form()
+    form.addRow(
+        "音量",
+        self.slider(self.config["voice"]["volume"], 0, 100, "%", self.bind("voice", "volume")),
+    )
+    self.owner = section("")
+    self.body.addWidget(self.owner)
+    form = self.form()
+    self.roles = QComboBox()
+    self.roles.activated.connect(self._choose)
+    form.addRow("聲音", self.roles)
+    self.bars = {}
+    for key, label, low, high, suffix in (
+        ("pitch", "音調", -50, 50, " Hz"),
+        ("rate", "語速", -50, 100, "%"),
+    ):
+      box = self.slider(0, low, high, suffix, lambda v, k=key: self._set(k, v))
+      self.bars[key] = box.findChild(QSlider)
+      form.addRow(label, box)
+    preview = QPushButton("試聽")
+    preview.clicked.connect(self._preview)
+    self.import_button = QPushButton("匯入音色...", objectName="primary")
+    self.import_button.clicked.connect(self._import)
+    self.body.addLayout(button_row(preview, self.import_button))
+    self.status = QLabel()
+    self.status.setWordWrap(True)
+    self.status.setTextFormat(Qt.TextFormat.PlainText)
+    self.body.addWidget(self.status)
+
+    self.body.addWidget(section("我匯入的音色"))
+    self.voices = QListWidget(objectName="list")
+    self.voices.setFixedHeight(120)
+    self.voices.itemDoubleClicked.connect(self._use_selected)
+    self.body.addWidget(self.voices)
+    use, rename, remove = QPushButton("給目前角色使用"), QPushButton("改名"), QPushButton("刪除")
+    use.clicked.connect(self._use_selected)
+    rename.clicked.connect(self._rename)
+    remove.clicked.connect(self._remove)
+    self.voice_buttons = (use, rename, remove)
+    self.voices.currentRowChanged.connect(self._update_buttons)
+    self.body.addLayout(button_row(*self.voice_buttons))
+
+    self.body.addWidget(section("配音服務"))
+    self.body.addWidget(
+        hint("微軟音色免費，不用設定。要用其他雲端配音，先新增服務並貼上你的金鑰。")
+    )
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    self.services = QComboBox()
+    self.services.currentIndexChanged.connect(self._load_service)
+    add = QPushButton("新增服務")
+    menu = QMenu(add)
+    menu.setStyleSheet(MENU_STYLE)
+    for kind, preset in tts.PROVIDERS.items():
+      menu.addAction(preset["label"], lambda k=kind: self._add_service(k))
+    add.setMenu(menu)
+    self.remove_service = QPushButton("刪除")
+    self.remove_service.clicked.connect(self._remove_service)
+    row.addWidget(self.services, 1)
+    row.addWidget(add)
+    row.addWidget(self.remove_service)
+    self.body.addLayout(row)
+    self.service_form = QWidget()
+    form = QFormLayout(self.service_form)
+    form.setContentsMargins(0, 0, 0, 0)
+    form.setHorizontalSpacing(14)
+    form.setVerticalSpacing(9)
+    self.service_name = QLineEdit()
+    self.key = QLineEdit()
+    self.key.setEchoMode(QLineEdit.EchoMode.Password)
+    self.model = QComboBox(editable=True)
+    self.model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+    self.base_url = QLineEdit(placeholderText="https://...")
+    form.addRow("名稱", self.service_name)
+    form.addRow("API 金鑰", self.key)
+    form.addRow("模型", self.model)
+    form.addRow("Base URL", self.base_url)
+    self.service_note = QLabel()
+    self.service_note.setWordWrap(True)
+    form.addRow("", self.service_note)
+    self.body.addWidget(self.service_form)
+    for field in (self.service_name, self.key, self.base_url, self.model.lineEdit()):
+      field.editingFinished.connect(self._save_service)
+    self.model.activated.connect(self._save_service)
+
+    self.body.addWidget(
+        hint(
+            "朗讀的文字會傳給你選的配音服務，付費服務依字數計費。語音輸入使用 Google 語音辨識。"
+            "請只使用你有權使用的聲音，不要複製沒有同意的真人聲音。"
+        )
+    )
+    self.body.addStretch()
+    self._reload_services()
+    self._reload_voices()
+    brain.speech.failed.connect(lambda text: set_status(self.status, text, "bad"))
+    brain.speech.fell_back.connect(lambda text: set_status(self.status, text, "bad"))
+    brain.speech.started_speaking.connect(lambda _: set_status(self.status, "", "good"))
+    brain.character_changed.connect(self.refresh)
+
+  def refresh(self):
+    self._loading = True
+    voice = self.config.voice(self.brain.folder)
+    self.enabled.setChecked(voice["enabled"])  # 右鍵選單也能開關語音
+    self.owner.setText(f"「{self.brain.character_name}」的聲音")
+    self.roles.clear()
+    for role, label in VOICES.items():
+      self.roles.addItem(label, role)
+    for item in self.config["voices"]:
+      self.roles.addItem(self._voice_label(item), CUSTOM_VOICE + item["id"])
+    selected = voice["selected"]
+    if self.roles.findData(selected) < 0:
+      # 音色已被刪除時顯示替代的聲音；設定檔裡手動填的微軟音色則保留
+      selected = voice["role"]
+      if self.roles.findData(selected) < 0:
+        self.roles.addItem(selected, selected)
+    self.roles.setCurrentIndex(self.roles.findData(selected))
+    for key, bar in self.bars.items():
+      bar.setValue(int(voice[key]))
+    self.bars["pitch"].setEnabled("custom" not in voice)
+    self.bars["pitch"].setToolTip("" if "custom" not in voice else "雲端配音不支援調整音調")
+    self._loading = False
+
+  def _set(self, key, value):
+    if not self._loading:
+      character = self.config.character(self.brain.folder, create=True)
+      character.setdefault("voice", {})[key] = value
+      self.brain.save_soon()
+
+  def _set_enabled(self, enabled):
+    self.bind("voice", "enabled")(enabled)
+    if not enabled:
+      self.brain.speech.stop_speaking()
+
+  def _preview(self):
+    set_status(self.status, "正在產生語音...", "busy")
+    self.brain.speech.say(PREVIEW_LINE, self.config.voice(self.brain.folder), fallback=False)
+
+  # ----------------- 音色 -----------------
+  def _voice_label(self, item) -> str:
+    service = tts.service_name(self.config["tts_services"], item["service"])
+    return f"{item['name']}（{service}）"
+
+  def _choose(self):
+    self.brain.use_voice(self.roles.currentData())
+    self.refresh()
+
+  def _reload_voices(self):
+    row = self.voices.currentRow()
+    self.voices.clear()
+    self.voices.addItems([self._voice_label(v) for v in self.config["voices"]])
+    self.voices.setCurrentRow(min(max(row, 0), self.voices.count() - 1))
+    self._update_buttons()
+
+  def _update_buttons(self, _=None):
+    for button in self.voice_buttons:
+      button.setEnabled(self.voices.currentRow() >= 0)
+
+  def _selected(self):
+    row = self.voices.currentRow()
+    return self.config["voices"][row] if row >= 0 else None
+
+  def _use_selected(self, _=None):
+    item = self._selected()
+    if item:
+      self.brain.use_voice(CUSTOM_VOICE + item["id"])
+      self.refresh()
+      self._preview()
+
+  def _rename(self):
+    item = self._selected()
+    if not item:
+      return
+    name, ok = QInputDialog.getText(self, "改名", "音色名稱", text=item["name"])
+    if ok and name.strip():
+      item["name"] = name.strip()[:60]
+      self.brain.save_soon()
+      self._reload_voices()
+      self.refresh()
+
+  def _remove(self):
+    item = self._selected()
+    if not item:
+      return
+    answer = QMessageBox.question(
+        self, "刪除音色", f"要從清單移除「{item['name']}」嗎？使用它的角色會換回內建聲音。"
+    )
+    if answer == QMessageBox.StandardButton.Yes:
+      self.config["voices"].remove(item)
+      self.brain.save_soon()
+      self._reload_voices()
+      self.refresh()
+
+  def _import(self):
+    self._save_service()
+    dialog = ImportVoiceDialog(self.brain, self.services.currentData(), self)
+    if dialog.exec() == QDialog.DialogCode.Accepted:
+      self.imported(dialog.service_id, dialog.imported)
+
+  def imported(self, service_id, item):
+    self.brain.use_voice(self.brain.add_voice(service_id, item))
+    self._reload_voices()
+    self.voices.setCurrentRow(self.voices.count() - 1)
+    self.refresh()
+    self._preview()
+
+  # ----------------- 配音服務 -----------------
+  def _service(self):
+    return self.config.tts_service(self.services.currentData() or "")
+
+  def _reload_services(self, select_id=""):
+    self.services.blockSignals(True)
+    self.services.clear()
+    for service in self.config["tts_services"]:
+      self.services.addItem(service["name"], service["id"])
+    self.services.setCurrentIndex(max(0, self.services.findData(select_id)))
+    self.services.blockSignals(False)
+    self._load_service()
+
+  def _load_service(self, _=None):
+    service = self._service()
+    self.services.setEnabled(service is not None)
+    self.remove_service.setEnabled(service is not None)
+    self.service_form.setVisible(service is not None)
+    if not service:
+      return
+    self.service_name.setText(service["name"])
+    self.key.clear()
+    self.key.setPlaceholderText(
+        "已儲存，輸入新的金鑰即可取代" if decrypt_key(service["api_key"]) else "貼上你的 API 金鑰"
+    )
+    self.model.clear()
+    self.model.addItems(tts.PROVIDERS[service["kind"]]["models"])
+    self.model.setEditText(service["model"])
+    self.base_url.setText(service["base_url"])
+    self._check_url(service)
+
+  def _check_url(self, service):
+    url = service["base_url"]
+    unsafe = url.startswith("http://") and not is_local(url)
+    text = "這個網址沒有加密（http），金鑰與文字可能被攔截" if unsafe else ""
+    set_status(self.service_note, text, "bad")
+
+  def _save_service(self, _=None):
+    service = self._service()
+    if not service:
+      return
+    name = self.service_name.text().strip() or service["name"]
+    renamed = name != service["name"]
+    service.update(
+        name=name, model=self.model.currentText().strip(), base_url=self.base_url.text().strip()
+    )
+    if self.key.text().strip():
+      service["api_key"] = encrypt_key(self.key.text().strip())
+      self.key.clear()
+      self.key.setPlaceholderText("已儲存，輸入新的金鑰即可取代")
+    self._check_url(service)
+    self.brain.save_soon()
+    if renamed:
+      self.services.setItemText(self.services.currentIndex(), name)
+      self._reload_voices()
+      self.refresh()
+
+  def _add_service(self, kind):
+    preset = tts.PROVIDERS[kind]
+    service = {
+        "id": new_id(),
+        "name": preset["name"],
+        "kind": kind,
+        "base_url": preset["base_url"],
+        "model": next(iter(preset["models"]), ""),
+        "api_key": "",
+    }
+    self.config["tts_services"].append(service)
+    self.brain.save_soon()
+    self._reload_services(service["id"])
+    (self.key if preset["base_url"] else self.base_url).setFocus()
+
+  def _remove_service(self):
+    service = self._service()
+    if not service:
+      return
+    voices = [v for v in self.config["voices"] if v["service"] == service["id"]]
+    extra = f"，從它匯入的 {len(voices)} 個音色也會移除" if voices else ""
+    answer = QMessageBox.question(
+        self, "刪除配音服務", f"確定要刪除「{service['name']}」和它的金鑰嗎{extra}？"
+    )
+    if answer == QMessageBox.StandardButton.Yes:
+      self.config["tts_services"].remove(service)
+      self.config["voices"] = [v for v in self.config["voices"] if v not in voices]
+      self.brain.save_soon()
+      self._reload_services()
+      self._reload_voices()
+      self.refresh()
+
+
+# ----------------- 互動與作息 -----------------
+class ActivityPage(Page):
+  title = "互動與作息"
+
+  def __init__(self, brain):
+    super().__init__(brain)
+    idle, presence = self.config["idle_chat"], self.config["presence"]
+    restart = brain.restart_idle_timer
+    self._weather_task = None
+
+    self.body.addWidget(section("主動搭話"))
+    self.body.addWidget(
+        self.checkbox("太久沒理牠時主動找我聊天", idle["enabled"], self.bind("idle_chat", "enabled", restart))
+    )
+    self.body.addWidget(
+        self.checkbox("搭話時可以偷看我的螢幕", idle["allow_screen"], self.bind("idle_chat", "allow_screen"))
+    )
+    form = self.form()
+    form.addRow(
+        "間隔", self.spin(idle["minutes"], 1, 600, " 分鐘", self.bind("idle_chat", "minutes", restart))
+    )
+
+    self.body.addWidget(section("陪玩模式"))
+    self.companion = QCheckBox("看著我的螢幕即興點評")
+    self.companion.setChecked(brain.companion_on)
+    self.companion.clicked.connect(brain.set_companion)
+    brain.companion_changed.connect(self.companion.setChecked)
+    self.body.addWidget(self.companion)
+    form = self.form()
+    form.addRow(
+        "每隔", self.spin(self.config["companion_seconds"], 10, 600, " 秒", self.bind("", "companion_seconds"))
+    )
+    self.body.addWidget(hint("間隔變更會在下次開啟陪玩時生效。畫面沒有變化時不會送出請求。"))
+
+    self.body.addWidget(section("作息"))
+    self.body.addWidget(
+        self.checkbox("我離開時打瞌睡，回來時打招呼", presence["enabled"], self.bind("presence", "enabled"))
+    )
+    form = self.form()
+    form.addRow(
+        "離開多久算不在",
+        self.spin(presence["away_minutes"], 1, 240, " 分鐘", self.bind("presence", "away_minutes")),
+    )
+    self.body.addWidget(
+        self.checkbox("太晚時提醒我睡覺", presence["bedtime_enabled"], self.bind("presence", "bedtime_enabled"))
+    )
+    form = self.form()
+    bedtime = QTimeEdit(QTime.fromString(presence["bedtime"], "HH:mm"))
+    bedtime.setDisplayFormat("HH:mm")
+    bedtime.timeChanged.connect(
+        lambda value: self.bind("presence", "bedtime")(value.toString("HH:mm"))
+    )
+    form.addRow("就寢時間", bedtime)
+
+    self.body.addWidget(section("每日簡報"))
+    briefing = self.config["briefing"]
+    self.body.addWidget(
+        self.checkbox("每天第一次見面時，告訴我天氣、提醒和昨天聊過的事", briefing["enabled"], self.bind("briefing", "enabled"))
+    )
+    form = self.form()
+    self.city = QLineEdit(briefing["city"], placeholderText="例如：台中、東京（留空就不報天氣）")
+    self.city.editingFinished.connect(
+        lambda: self.bind("briefing", "city")(self.city.text().strip())
+    )
+    self.city.returnPressed.connect(self._check_weather)
+    self.check = QPushButton("查詢")
+    self.check.clicked.connect(self._check_weather)
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    row.addWidget(self.city, 1)
+    row.addWidget(self.check)
+    form.addRow("所在城市", row)
+    self.weather = QLabel()
+    self.weather.setWordWrap(True)
+    form.addRow("", self.weather)
+    now = QPushButton("現在聽簡報")
+    now.clicked.connect(brain.brief)
+    self.body.addLayout(button_row(now))
+    self.body.addWidget(hint("城市名稱只會傳給天氣服務 Open-Meteo。每天的簡報會使用一次 AI 請求。"))
+    self.body.addStretch()
+
+  def _check_weather(self):
+    city = self.city.text().strip()
+    if not city or self._weather_task:
+      return
+    set_status(self.weather, "查詢中...", "busy")
+
+    def work():
+      try:
+        return fetch_weather(city), "good"
+      except WeatherError as e:
+        return str(e), "bad"
+
+    def finished():
+      self._weather_task = None
+
+    self._weather_task = TaskWorker(work)
+    self._weather_task.succeeded.connect(lambda r: set_status(self.weather, *r))
+    self._weather_task.finished.connect(finished)
+    self._weather_task.start()
+
+
+# ----------------- 專注與提醒 -----------------
+class FocusPage(Page):
+  title = "專注與提醒"
+
+  def __init__(self, brain):
+    super().__init__(brain)
+    focus = self.config["focus"]
+    self.body.addWidget(section("專注模式"))
+    self.body.addWidget(hint("專注時牠會安靜陪著你，不搭話也不看螢幕，時間到再叫你休息。"))
+    form = self.form()
+    form.addRow("專注", self.spin(focus["work"], 1, 180, " 分鐘", self.bind("focus", "work")))
+    form.addRow("休息", self.spin(focus["rest"], 1, 60, " 分鐘", self.bind("focus", "rest")))
+    form.addRow("輪數", self.spin(focus["rounds"], 1, 12, " 輪", self.bind("focus", "rounds")))
+    self.toggle = QPushButton("開始專注", objectName="primary")
+    self.toggle.clicked.connect(self._toggle)
+    self.clock = QLabel()
+    self.body.addLayout(button_row(self.toggle, self.clock))
+    brain.focus_changed.connect(self._on_focus)
+
+    self.body.addWidget(section("提醒事項"))
+    self.list = QListWidget(objectName="list")
+    self.list.setMinimumHeight(130)
+    self.body.addWidget(self.list, 1)
+    row = QHBoxLayout()
+    self.repeat = QComboBox()
+    for key, label in (
+        ("later", "幾分鐘後"),
+        ("", "指定時間"),
+        ("daily", "每天"),
+        ("weekdays", "平日"),
+        ("weekly", "每週"),
+    ):
+      self.repeat.addItem(label, key)
+    self.repeat.currentIndexChanged.connect(self._update_fields)
+    self.minutes = QSpinBox(minimum=1, maximum=60 * 24 * 7)
+    self.minutes.setSuffix(" 分鐘")
+    self.minutes.setValue(10)
+    self.weekday = QComboBox()
+    self.weekday.addItems([f"週{d}" for d in "一二三四五六日"])
+    self.time = QTimeEdit(QTime(8, 0))
+    self.time.setDisplayFormat("HH:mm")
+    self.content = QLineEdit(placeholderText="提醒內容，例如：喝水")
+    self.content.returnPressed.connect(self._add)
+    add = QPushButton("新增")
+    add.clicked.connect(self._add)
+    for widget in (self.repeat, self.weekday, self.minutes, self.time):
+      row.addWidget(widget)
+    row.addWidget(self.content, 1)
+    row.addWidget(add)
+    self.body.addLayout(row)
+    remove = QPushButton("刪除選取")
+    remove.clicked.connect(self._remove)
+    self.body.addLayout(button_row(remove))
+    self.body.addWidget(hint("也可以直接跟牠說「十分鐘後提醒我喝水」或「每天早上八點叫我起床」。"))
+    self._update_fields()
+    brain.reminder_due.connect(lambda _: self.refresh())
+    brain.replied.connect(lambda *_: self.refresh())
+
+  def _toggle(self):
+    if self.brain.focus_phase:
+      self.brain.stop_focus()
+    else:
+      self.brain.start_focus()
+
+  def _on_focus(self, phase, seconds):
+    self.toggle.setText("結束專注" if phase else "開始專注")
+    label = {"work": "專注中", "rest": "休息中"}.get(phase)
+    self.clock.setText(f"{label} {seconds // 60:02d}:{seconds % 60:02d}" if label else "")
+
+  def _update_fields(self, _=None):
+    repeat = self.repeat.currentData()
+    self.minutes.setVisible(repeat == "later")
+    self.time.setVisible(repeat != "later")
+    self.weekday.setVisible(repeat == "weekly")
+
+  def refresh(self):
+    selected = self.list.currentItem()
+    selected_id = selected.data(Qt.ItemDataRole.UserRole) if selected else None
+    self.list.clear()
+    for item in self.brain.reminders.items():
+      due = datetime.fromisoformat(item["due"])
+      when = f"{due:%m/%d}（{'一二三四五六日'[due.weekday()]}）{due:%H:%M}"
+      repeat = f"　{REPEATS[item['repeat']]}" if item["repeat"] else ""
+      row = QListWidgetItem(f"{when}{repeat}　{item['text']}")
+      row.setData(Qt.ItemDataRole.UserRole, item["id"])
+      self.list.addItem(row)
+      if item["id"] == selected_id:
+        self.list.setCurrentItem(row)
+
+  def _add(self):
+    text, repeat = self.content.text(), self.repeat.currentData()
+    if not text.strip():
+      return
+    if repeat == "later":
+      self.brain.reminders.add(text, self.minutes.value())
+    else:
+      weekday = self.weekday.currentIndex() + 1 if repeat == "weekly" else None
+      due = first_due(self.time.time().toString("HH:mm"), repeat, weekday)
+      self.brain.reminders.add_at(text, due, repeat)
+    self.content.clear()
+    self.refresh()
+
+  def _remove(self):
+    item = self.list.currentItem()
+    if item:
+      self.brain.reminders.remove(item.data(Qt.ItemDataRole.UserRole))
+      self.refresh()
+
+
+# ----------------- 記憶 -----------------
+class MemoryPage(Page):
+  title = "關係與記憶"
+
+  def __init__(self, brain):
+    super().__init__(brain)
+    self.owner = hint("")
+    self.body.addWidget(self.owner)
+    self.body.addWidget(section("關係"))
+    self.body.addWidget(
+        self.checkbox(
+            "好感與心情會影響牠的語氣",
+            self.config["bond_enabled"],
+            self.bind("", "bond_enabled", self._show_bond),
+        )
+    )
+    form = self.form()
+    self.affinity, self.affinity_text = QProgressBar(textVisible=False), QLabel()
+    self.mood, self.mood_text = QProgressBar(textVisible=False), QLabel()
+    for label, bar, text in (
+        ("好感", self.affinity, self.affinity_text),
+        ("心情", self.mood, self.mood_text),
+    ):
+      row = QHBoxLayout()
+      row.setSpacing(12)
+      row.addWidget(bar, 1)
+      text.setFixedWidth(110)
+      row.addWidget(text)
+      form.addRow(label, row)
+    restart = QPushButton("重新認識")
+    restart.clicked.connect(self._reset_bond)
+    self.body.addLayout(button_row(restart))
+    brain.bond_changed.connect(self._show_bond)
+    self.body.addWidget(section("主人印象本"))
+    self.body.addWidget(hint("牠會從對話中自動整理，並在聊天時參考。每行一項，可以直接修改。"))
+    self._edits = {}
+    self._loading = False
+    self._timer = QTimer(self, singleShot=True, interval=700)
+    self._timer.timeout.connect(self._save)
+    for field, (label, _) in MEMORY_FIELDS.items():
+      self.body.addWidget(section(label))
+      edit = QTextEdit(acceptRichText=False)
+      edit.setMinimumHeight(84)
+      edit.textChanged.connect(self._changed)
+      self._edits[field] = edit
+      self.body.addWidget(edit, 1)
+    forget = QPushButton("全部遺忘")
+    forget.clicked.connect(self._forget)
+    self.body.addLayout(button_row(forget))
+    brain.memory_changed.connect(self.refresh)
+    brain.character_changed.connect(self._on_character)
+    self.refresh()
+
+  def _read(self) -> dict:
+    return {
+        field: [x.strip() for x in edit.toPlainText().splitlines() if x.strip()]
+        for field, edit in self._edits.items()
+    }
+
+  def _show_bond(self):
+    bond, enabled = self.brain.bond, self.config["bond_enabled"]
+    self.affinity.setValue(bond.affinity)
+    self.affinity_text.setText(f"{bond.level[1]}　{bond.affinity}")
+    self.mood.setValue(bond.mood)
+    self.mood_text.setText(bond.mood_label)
+    for widget in (self.affinity, self.affinity_text, self.mood, self.mood_text):
+      widget.setEnabled(enabled)
+
+  def _reset_bond(self):
+    answer = QMessageBox.question(self, "重新認識", "好感和心情會回到剛認識的時候，確定嗎？")
+    if answer == QMessageBox.StandardButton.Yes:
+      self.brain.reset_bond()
+
+  def _on_character(self):
+    self._timer.stop()  # 舊角色的內容已在切換前存好
+    self.refresh()
+
+  def refresh(self):
+    self.owner.setText(f"這是「{self.brain.character_name}」和你的關係與記憶，每個角色各自獨立。")
+    self._show_bond()
+    if self._timer.isActive() or self._read() == self.brain.memory:
+      return  # 正在編輯，或內容相同時不要移動游標
+    self._loading = True
+    for field, edit in self._edits.items():
+      edit.setPlainText("\n".join(self.brain.memory.get(field, [])))
+    self._loading = False
+
+  def _changed(self):
+    if not self._loading:
+      self._timer.start()
+
+  def _save(self):
+    self.brain.set_memory(self._read())
+
+  def flush(self):
+    if self._timer.isActive():
+      self._timer.stop()
+      self._save()
+
+  def _forget(self):
+    answer = QMessageBox.question(self, "全部遺忘", "牠會忘記所有對你的印象和聊過的事，無法復原。確定嗎？")
+    if answer == QMessageBox.StandardButton.Yes:
+      self._timer.stop()
+      self.brain.forget_all()
+
+
+# ----------------- 應用程式 -----------------
+class AppsPage(Page):
+  title = "應用程式"
+
+  def __init__(self, brain):
+    super().__init__(brain)
+    self.body.addWidget(
+        hint(
+            "跟牠說「幫我開 Apex」時會從這裡找。已安裝在開始功能表的程式不用加也能開。"
+            "目標可以是檔案路徑，或 steam://run/遊戲編號。"
+        )
+    )
+    self.table = QTableWidget(0, 2)
+    self.table.setHorizontalHeaderLabels(["名稱", "路徑或網址"])
+    self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+    self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft)
+    self.table.verticalHeader().hide()
+    self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    self.table.setColumnWidth(0, 160)
+    for name, target in self.config["apps"].items():
+      self._append(name, target)
+    self.table.itemChanged.connect(self._save)
+    self.body.addWidget(self.table, 1)
+    browse = QPushButton("選擇程式...")
+    browse.clicked.connect(self._browse)
+    add = QPushButton("手動新增")
+    add.clicked.connect(self._add_manual)
+    remove = QPushButton("刪除選取")
+    remove.clicked.connect(self._remove)
+    self.body.addLayout(button_row(browse, add, remove))
+
+  def _append(self, name, target):
+    row = self.table.rowCount()
+    self.table.blockSignals(True)
+    self.table.insertRow(row)
+    self.table.setItem(row, 0, QTableWidgetItem(name))
+    self.table.setItem(row, 1, QTableWidgetItem(target))
+    self.table.blockSignals(False)
+
+  def _save(self, _=None):
+    apps = {}
+    for row in range(self.table.rowCount()):
+      name = self.table.item(row, 0).text().strip()
+      target = self.table.item(row, 1).text().strip()
+      if name and target:
+        apps[name] = target
+    self.config["apps"] = apps
+    self.brain.save_soon()
+
+  def _browse(self):
+    path, _ = QFileDialog.getOpenFileName(
+        self, "選擇程式", "", "程式與捷徑 (*.exe *.lnk *.url);;所有檔案 (*)"
+    )
+    if path:
+      name = path.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+      self._append(name.lower(), path.replace("/", "\\"))
+      self._save()
+
+  def _add_manual(self):
+    name, ok = QInputDialog.getText(self, "新增應用程式", "你會怎麼稱呼它？")
+    if not ok or not name.strip():
+      return
+    target, ok = QInputDialog.getText(self, "新增應用程式", "路徑或網址（例如 steam://run/730）")
+    if ok and target.strip():
+      self._append(name.strip(), target.strip())
+      self._save()
+
+  def _remove(self):
+    for row in sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True):
+      self.table.removeRow(row)
+    self._save()
+
+
+# ----------------- 匯入音色 -----------------
+class ImportVoiceDialog(QDialog):
+  """搜尋音色庫，或貼上音色 ID、網址來匯入。"""
+
+  def __init__(self, brain: Brain, service_id: str = "", parent=None):
+    super().__init__(parent, objectName="panel")
+    self.brain = brain
+    self.config = brain.config
+    self.imported = None
+    self._items = []
+    self._token = 0
+    self.setWindowTitle("匯入音色")
+    self.setStyleSheet(PANEL_STYLE)
+    self.resize(620, 600)
+    layout = QVBoxLayout(self)
+    layout.setContentsMargins(24, 20, 24, 20)
+    layout.setSpacing(10)
+
+    self.service = QComboBox()
+    self.service.addItem(f"{tts.EDGE_NAME}，不需要金鑰", tts.EDGE)
+    for service in self.config["tts_services"]:
+      self.service.addItem(service["name"], service["id"])
+    self.service.setCurrentIndex(max(0, self.service.findData(service_id)))
+    self.service.currentIndexChanged.connect(self._search)
+    self.keyword = QLineEdit(placeholderText="搜尋名稱、風格或語言，例如：少女、溫柔、ja")
+    self.keyword.returnPressed.connect(self._search)
+    search = QPushButton("搜尋", autoDefault=False)
+    search.clicked.connect(self._search)
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    row.addWidget(self.service)
+    row.addWidget(self.keyword, 1)
+    row.addWidget(search)
+    layout.addLayout(row)
+
+    self.list = QListWidget(objectName="list")
+    self.list.setWordWrap(True)
+    self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    self.list.currentRowChanged.connect(self._update_buttons)
+    self.list.itemDoubleClicked.connect(self._preview)
+    layout.addWidget(self.list, 1)
+    self.preview = QPushButton("試聽", autoDefault=False)
+    self.preview.clicked.connect(self._preview)
+    self.use = QPushButton("匯入並使用", objectName="primary", autoDefault=False)
+    self.use.clicked.connect(self._use)
+    layout.addLayout(button_row(self.preview, self.use))
+
+    self.link = QLineEdit(placeholderText="或貼上在網站上找到的音色 ID 或網址")
+    self.link.returnPressed.connect(self._use_link)
+    self.paste = QPushButton("用 ID 匯入", autoDefault=False)
+    self.paste.clicked.connect(self._use_link)
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    row.addWidget(self.link, 1)
+    row.addWidget(self.paste)
+    layout.addLayout(row)
+    self.status = QLabel()
+    self.status.setWordWrap(True)
+    self.status.setTextFormat(Qt.TextFormat.PlainText)
+    layout.addWidget(self.status)
+    self.note = hint("")
+    layout.addWidget(self.note)
+    brain.speech.failed.connect(self._on_speech_failed)
+    brain.speech.started_speaking.connect(self._on_speech_started)
+    self._search()
+
+  @property
+  def service_id(self) -> str:
+    return self.service.currentData()
+
+  def _service(self):
+    return self.config.tts_service(self.service_id)  # 微軟音色為 None
+
+  def _run(self, busy_text, function, on_done):
+    self._token += 1  # 換了服務或重新搜尋後，忽略較舊的結果
+    token = self._token
+    service = self._service()
+    service = dict(service) if service else None
+    set_status(self.status, busy_text, "busy")
+
+    def work():
+      try:
+        return function(service), ""
+      except tts.TTSError as e:
+        return None, str(e)
+
+    worker = TaskWorker(work)
+    worker.succeeded.connect(lambda result: self._finish(token, result, on_done))
+    worker.failed.connect(lambda message: self._finish(token, (None, message), on_done))
+    self.brain.launch(worker)
+
+  def _finish(self, token, result, on_done):
+    if token != self._token:
+      return
+    value, error = result
+    set_status(self.status, error, "bad")
+    if not error:
+      on_done(value)
+    self._update_buttons()
+
+  def _search(self, _=None):
+    self.list.clear()
+    self._items = []
+    self._update_buttons()
+    service = self._service()
+    self.note.setText(
+        "音色庫的聲音匯入時，會加入你 ElevenLabs 帳號的 My Voices。"
+        if service and service["kind"] == "elevenlabs"
+        else ""
+    )
+    keyword = self.keyword.text()
+    self._run("正在搜尋...", lambda s: tts.search(s, keyword), self._show)
+
+  def _show(self, items):
+    self._items = items
+    for item in items:
+      self.list.addItem(f"{item['name']}\n{item['detail']}")
+    if items:
+      self.list.setCurrentRow(0)
+      set_status(self.status, f"找到 {len(items)} 個音色", "good")
+    else:
+      set_status(self.status, "沒有找到，換個關鍵字試試", "busy")
+
+  def _current(self):
+    row = self.list.currentRow()
+    return self._items[row] if 0 <= row < len(self._items) else None
+
+  def _update_buttons(self, _=None):
+    for button in (self.preview, self.use):
+      button.setEnabled(self._current() is not None)
+
+  def _preview(self, _=None):
+    item, service = self._current(), self._service()
+    if not item:
+      return
+    set_status(self.status, "正在載入試聽...", "busy")
+    voice = self.config.voice(self.brain.folder)
+    if item["sample"]:
+      self.brain.speech.play_sample(item["sample"], voice["volume"])
+      return
+    if service:
+      voice["custom"] = {"service": dict(service), "voice": item["voice"]}
+    else:
+      voice.pop("custom", None)
+      voice["role"] = item["voice"]
+    self.brain.speech.say(PREVIEW_LINE, voice, fallback=False)
+
+  def _on_speech_failed(self, text):
+    set_status(self.status, text, "bad")
+
+  def _on_speech_started(self, _):
+    set_status(self.status, "播放中", "good")
+
+  def _use(self):
+    item = self._current()
+    if item:
+      self._run("正在匯入...", lambda s: tts.adopt(s, item), self._done)
+
+  def _use_link(self):
+    text = self.link.text()
+    self._run("正在匯入...", lambda s: tts.adopt(s, tts.resolve(s, text)), self._done)
+
+  def _done(self, item):
+    self.imported = item
+    self.accept()
+
+  def done(self, result):
+    self._token += 1
+    self.brain.speech.stop_speaking()
+    self.brain.speech.failed.disconnect(self._on_speech_failed)
+    self.brain.speech.started_speaking.disconnect(self._on_speech_started)
+    super().done(result)
+
+
+# ----------------- 傳送檔案 -----------------
+class SendFileDialog(QDialog):
+  """傳送前先確認檔案、要求，以及內容會送到哪個服務。"""
+
+  def __init__(self, brain: Brain, attachment, parent=None):
+    super().__init__(parent, objectName="panel")
+    self.setWindowTitle("給牠看檔案")
+    self.setStyleSheet(PANEL_STYLE)
+    self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+    self.setMinimumWidth(460)
+    layout = QVBoxLayout(self)
+    layout.setContentsMargins(24, 20, 24, 20)
+    layout.setSpacing(10)
+    name = QLabel(attachment.name, objectName="section")
+    name.setTextFormat(Qt.TextFormat.PlainText)
+    name.setWordWrap(True)
+    layout.addWidget(name)
+    layout.addWidget(hint(attachment.summary))
+    if attachment.kind == "text":
+      preview = QTextEdit(readOnly=True)
+      preview.setPlainText(attachment.data[:600])
+      preview.setFixedHeight(110)
+      layout.addWidget(preview)
+
+    self.request = QComboBox(editable=True)
+    choices = ["摘要重點", "翻譯成繁體中文", "用簡單的話解釋"]
+    if attachment.kind == "image":
+      choices = ["描述這張圖片", "讀出圖片裡的文字並翻譯成繁體中文", "說說你的感想"]
+    self.request.addItems(choices)
+    layout.addWidget(QLabel("要牠做什麼（可以自己輸入）"))
+    layout.addWidget(self.request)
+
+    profiles = [brain.config.chat_profile()]
+    if attachment.kind == "image":
+      profiles.insert(0, brain.config.vision_profile())
+    services = list(dict.fromkeys(p["name"] for p in profiles if p))
+    remote = any(p and not is_local(p["base_url"]) for p in profiles)
+    if services:
+      where = "、".join(services)
+      layout.addWidget(
+          hint(
+              f"內容會傳送給：{where}"
+              + ("，請不要傳送機密資料。" if remote else "（在這台電腦上執行）。")
+          )
+      )
+    send = QPushButton("傳送", objectName="primary")
+    send.setDefault(True)
+    send.clicked.connect(self.accept)
+    cancel = QPushButton("取消")
+    cancel.clicked.connect(self.reject)
+    layout.addLayout(button_row(send, cancel))
+
+
+# ----------------- 主視窗 -----------------
+class ControlPanel(QWidget):
+
+  def __init__(self, brain: Brain, reset_position, apply_hotkey):
+    super().__init__(objectName="panel")
+    self.brain = brain
+    self.setWindowTitle("AI 桌寵控制面板")
+    self.setStyleSheet(PANEL_STYLE)
+    self.resize(880, 660)
+    self.setMinimumSize(760, 520)
+
+    self.memory_page = MemoryPage(brain)
+    self.pages = {
+        "chat": ChatPage(brain),
+        "api": ApiPage(brain),
+        "persona": PersonaPage(brain),
+        "character": CharacterPage(brain),
+        "look": LookPage(brain, reset_position, apply_hotkey),
+        "voice": VoicePage(brain),
+        "focus": FocusPage(brain),
+        "activity": ActivityPage(brain),
+        "memory": self.memory_page,
+        "apps": AppsPage(brain),
+    }
+    layout = QHBoxLayout(self)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    self.nav = QListWidget(objectName="nav")
+    self.nav.setFixedWidth(168)
+    self.stack = QStackedWidget()
+    self._guard = WheelGuard(self)
+    for key, page in self.pages.items():
+      self.nav.addItem(page.title)
+      if key == "chat":  # 聊天頁自己會捲動
+        self.stack.addWidget(page)
+      else:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+        self.stack.addWidget(scroll)
+      for kind in (QComboBox, QAbstractSpinBox, QSlider):
+        for widget in page.findChildren(kind):
+          widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+          widget.installEventFilter(self._guard)
+    self.ensurePolished()
+    align_labels(self)
+    self.nav.currentRowChanged.connect(self._switch)
+    layout.addWidget(self.nav)
+    layout.addWidget(self.stack, 1)
+    self.nav.setCurrentRow(0)
+
+  def _switch(self, row):
+    self.stack.setCurrentIndex(row)
+    list(self.pages.values())[row].refresh()
+
+  def open(self, page: str = ""):
+    if page:
+      self.nav.setCurrentRow(list(self.pages).index(page))
+    if self.isMinimized():
+      self.showNormal()
+    self.show()
+    self.raise_()
+    self.activateWindow()
+    self._switch(self.nav.currentRow())
+
+  def confirm_file(self, attachment):
+    dialog = SendFileDialog(self.brain, attachment)
+    if dialog.exec() == QDialog.DialogCode.Accepted:
+      self.brain.send_file(attachment, dialog.request.currentText())
+
+  def flush(self):
+    """結束前把還在編輯中的欄位存下來。"""
+    self.pages["api"]._save_form()
+    self.memory_page.flush()

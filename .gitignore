@@ -1,0 +1,21 @@
+# 個人資料與金鑰
+config.json
+key.txt
+memory.json
+character_data.json
+reminders.json
+*.wav
+
+# 有授權限制或來源不明的素材
+web/*/
+assets/pet.png
+
+# 舊版與產生的檔案
+pet_*.py
+Modelfile
+啟動.txt
+dist/
+build/
+__pycache__/
+*.pyc
+.tmp_*
