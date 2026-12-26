@@ -74,7 +74,7 @@ class Bond:
     return self.mood < 30
 
   def settle(self, now: datetime = None) -> None:
-    """依經過的時間調整：心情慢慢平復，太久沒理牠會失落。"""
+    """依經過的時間調整：心情慢慢平復，太久沒理他會失落。"""
     now = now or datetime.now()
     data = self.data
     try:

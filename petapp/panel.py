@@ -210,7 +210,7 @@ class ChatPage(Page):
     self.rows = QVBoxLayout(holder)
     self.rows.setContentsMargins(0, 0, 8, 0)
     self.rows.setSpacing(8)
-    self.empty = hint("還沒有對話。在下面輸入訊息，或到桌面上摸摸牠。")
+    self.empty = hint("還沒有對話。在下面輸入訊息，或到桌面上摸摸他。")
     self.rows.addWidget(self.empty)
     self.rows.addStretch()
     self.scroll.setWidget(holder)
@@ -796,7 +796,7 @@ class WelcomeDialog(QDialog):
     layout = QVBoxLayout(self)
     layout.setContentsMargins(26, 22, 26, 20)
     layout.setSpacing(9)
-    layout.addWidget(QLabel("要怎麼讓牠開口說話？", objectName="title"))
+    layout.addWidget(QLabel("要怎麼讓他開口說話？", objectName="title"))
     layout.addWidget(hint("選一個就好，之後可以在「API 連線」更換。"))
     model = local_ai.MODELS[local_ai.recommended()]
     size = local_ai.download_size(local_ai.recommended()) / 1e9
@@ -1256,7 +1256,7 @@ class CharacterPage(Page):
     folder, name = item.data(Qt.ItemDataRole.UserRole), item.text()
     answer = QMessageBox.question(
         self, "刪除角色", f"確定要刪除「{name}」嗎？模型檔案會移到資源回收筒，"
-        "牠的人設、記憶和好感度會一起刪除，無法復原。"
+        "他的人設、記憶和好感度會一起刪除，無法復原。"
     )
     if answer != QMessageBox.StandardButton.Yes:
       return
@@ -1602,7 +1602,7 @@ class ActivityPage(Page):
 
     self.body.addWidget(section("主動搭話"))
     self.body.addWidget(
-        self.checkbox("太久沒理牠時主動找我聊天", idle["enabled"], self.bind("idle_chat", "enabled", restart))
+        self.checkbox("太久沒理他時主動找我聊天", idle["enabled"], self.bind("idle_chat", "enabled", restart))
     )
     self.body.addWidget(
         self.checkbox("搭話時可以偷看我的螢幕", idle["allow_screen"], self.bind("idle_chat", "allow_screen"))
@@ -1700,7 +1700,7 @@ class FocusPage(Page):
     super().__init__(brain)
     focus = self.config["focus"]
     self.body.addWidget(section("專注模式"))
-    self.body.addWidget(hint("專注時牠會安靜陪著你，不搭話也不看螢幕，時間到再叫你休息。"))
+    self.body.addWidget(hint("專注時他會安靜陪著你，不搭話也不看螢幕，時間到再叫你休息。"))
     form = self.form()
     form.addRow("專注", self.spin(focus["work"], 1, 180, " 分鐘", self.bind("focus", "work")))
     form.addRow("休息", self.spin(focus["rest"], 1, 60, " 分鐘", self.bind("focus", "rest")))
@@ -1745,7 +1745,7 @@ class FocusPage(Page):
     remove = QPushButton("刪除選取")
     remove.clicked.connect(self._remove)
     self.body.addLayout(button_row(remove))
-    self.body.addWidget(hint("也可以直接跟牠說「十分鐘後提醒我喝水」或「每天早上八點叫我起床」。"))
+    self.body.addWidget(hint("也可以直接跟他說「十分鐘後提醒我喝水」或「每天早上八點叫我起床」。"))
     self._update_fields()
     brain.reminder_due.connect(lambda _: self.refresh())
     brain.replied.connect(lambda *_: self.refresh())
@@ -1812,7 +1812,7 @@ class MemoryPage(Page):
     self.body.addWidget(section("關係"))
     self.body.addWidget(
         self.checkbox(
-            "好感與心情會影響牠的語氣",
+            "好感與心情會影響他的語氣",
             self.config["bond_enabled"],
             self.bind("", "bond_enabled", self._show_bond),
         )
@@ -1835,7 +1835,7 @@ class MemoryPage(Page):
     self.body.addLayout(button_row(restart))
     brain.bond_changed.connect(self._show_bond)
     self.body.addWidget(section("主人印象本"))
-    self.body.addWidget(hint("牠寫日記時會順便整理，每次聊天都會參考。每行一項，可以直接修改。"))
+    self.body.addWidget(hint("他寫日記時會順便整理，每次聊天都會參考。每行一項，可以直接修改。"))
     self._edits = {}
     self._loading = False
     self._timer = QTimer(self, singleShot=True, interval=700)
@@ -1902,7 +1902,7 @@ class MemoryPage(Page):
       self._save()
 
   def _forget(self):
-    answer = QMessageBox.question(self, "全部遺忘", "牠會忘記所有對你的印象、日記和聊過的事，無法復原。確定嗎？")
+    answer = QMessageBox.question(self, "全部遺忘", "他會忘記所有對你的印象、日記和聊過的事，無法復原。確定嗎？")
     if answer == QMessageBox.StandardButton.Yes:
       self._timer.stop()
       self.brain.forget_all()
@@ -1918,7 +1918,7 @@ class DiaryPage(Page):
     self.body.addWidget(self.owner)
     self.body.addWidget(
         self.checkbox(
-            "讓牠寫日記",
+            "讓他寫日記",
             self.config["diary_enabled"],
             self.bind("", "diary_enabled", self.refresh),
         )
@@ -1971,7 +1971,7 @@ class DiaryPage(Page):
     elif count:
       text = f"還有 {count} 句話沒寫進日記，聊天停下來後就會寫。"
     else:
-      text = "聊過的事都寫好了。" if self.brain.journal else "還沒有日記，先跟牠聊聊天吧。"
+      text = "聊過的事都寫好了。" if self.brain.journal else "還沒有日記，先跟他聊聊天吧。"
     self.status.setText(text)
     self.write.setEnabled(bool(count) and not self.brain.is_writing and self.config.can_chat())
     self.write.setVisible(enabled or bool(count))
@@ -2010,7 +2010,7 @@ class DiaryPage(Page):
     self._loading = True
     self.text.setPlainText(text)
     self._loading = False
-    if cursor:  # 牠只會在最後面加一段，原本的位置不變
+    if cursor:  # 他只會在最後面加一段，原本的位置不變
       moved = self.text.textCursor()
       moved.setPosition(min(cursor, len(text)))
       self.text.setTextCursor(moved)
@@ -2036,7 +2036,7 @@ class AppsPage(Page):
     super().__init__(brain)
     self.body.addWidget(
         hint(
-            "跟牠說「幫我開 Apex」時會從這裡找。已安裝在開始功能表的程式不用加也能開。"
+            "跟他說「幫我開 Apex」時會從這裡找。已安裝在開始功能表的程式不用加也能開。"
             "目標可以是檔案路徑，或 steam://run/遊戲編號。"
         )
     )
@@ -2281,7 +2281,7 @@ class SendFileDialog(QDialog):
 
   def __init__(self, brain: Brain, attachment, parent=None):
     super().__init__(parent, objectName="panel")
-    self.setWindowTitle("給牠看檔案")
+    self.setWindowTitle("給他看檔案")
     self.setStyleSheet(PANEL_STYLE)
     self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
     self.setMinimumWidth(460)
@@ -2304,7 +2304,7 @@ class SendFileDialog(QDialog):
     if attachment.kind == "image":
       choices = ["描述這張圖片", "讀出圖片裡的文字並翻譯成繁體中文", "說說你的感想"]
     self.request.addItems(choices)
-    layout.addWidget(QLabel("要牠做什麼（可以自己輸入）"))
+    layout.addWidget(QLabel("要他做什麼（可以自己輸入）"))
     layout.addWidget(self.request)
 
     profiles = [brain.config.chat_profile()]

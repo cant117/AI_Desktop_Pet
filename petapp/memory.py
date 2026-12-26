@@ -64,7 +64,7 @@ def diary_prompt(name: str, persona: str, memory: dict, turns: list, day: date) 
       f"你目前記得的事：\n{json.dumps(memory, ensure_ascii=False)}\n\n"
       f"接下來發生的事：\n{transcript(turns, day)}\n\n"
       "請整理成 JSON：\n"
-      "diary：用「我」的口吻寫 1～4 句日記，稱呼對方「主人」。主人說的具體內容都要寫清楚，"
+      "diary：用「我」的口吻寫 1～4 句日記，稱呼對方「主人」，代稱用「他」。主人說的具體內容都要寫清楚，"
       "例如名字、日期、地點、數字、作品和心情，日期照括號裡的寫。只寫真的發生過的事，"
       "你自己說的話可能有錯，不要當成主人的事。\n"
       "add：主人親口說的新資訊，每項一句短句，只放以後還用得到的，沒有就留空。"

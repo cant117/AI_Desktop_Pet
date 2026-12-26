@@ -280,7 +280,7 @@ class Brain(QObject):
     self.appearance_changed.emit()
 
   def forget_character(self, folder: str) -> None:
-    """角色被刪除時，連同它的記憶與設定一起移除。"""
+    """角色被刪除時，連同他的記憶與設定一起移除。"""
     self.config["characters"].pop(folder, None)
     self.states.forget(folder)
     self._histories.pop(folder, None)
@@ -767,7 +767,7 @@ class Brain(QObject):
     self._focus_minutes = minutes or self.config["focus"]["work"]
     self._focus_round = 1
     self._enter_phase("work", self._focus_minutes)
-    if not self.is_thinking:  # 由 AI 開始時，它自己會說加油
+    if not self.is_thinking:  # 由 AI 開始時，他自己會說加油
       self.notice.emit(f"專注 {self._focus_minutes} 分鐘，我會安靜陪你")
 
   def stop_focus(self) -> None:
