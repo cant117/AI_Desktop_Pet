@@ -1,5 +1,6 @@
 """回覆文字清理：去除思考內容、取出情緒標記、整理成適合朗讀的句子。"""
 
+import ctypes
 import re
 
 MOODS = {
@@ -22,6 +23,27 @@ _THINK = re.compile(r"<think>[\s\S]*?(?:</think>|$)")
 _PARTIAL_TAG = re.compile(r"(?:[\[【][^\[\]【】]{0,2}|<[a-z]{0,5})$")
 
 
+def _is_simplified(char: str) -> bool:
+  return "\u4e00" <= char <= "\u9fff" and not char.encode("big5", "ignore")
+
+
+def to_traditional(text: str) -> str:
+  """小模型偶爾會混進幾個簡體字，換回繁體。日文，或整段都是簡體（多半是主人要求的）則不動。"""
+  found = {char for char in text if _is_simplified(char)}
+  if not found or re.search(r"[\u3040-\u30ff]", text):
+    return text
+  hanzi = re.findall(r"[\u4e00-\u9fff]", text)
+  if len(hanzi) >= 20 and sum(char in found for char in hanzi) > len(hanzi) / 4:
+    return text
+  chars = "".join(found)
+  output = ctypes.create_unicode_buffer(len(chars) + 1)
+  # 0x04000000 = LCMAP_TRADITIONAL_CHINESE，Windows 內建的一對一字表
+  size = ctypes.windll.kernel32.LCMapStringEx(
+      "zh-TW", 0x04000000, chars, len(chars), output, len(chars), None, None, 0
+  )
+  return text.translate(str.maketrans(chars, output[:size])) if size == len(chars) else text
+
+
 def clean_reply(raw: str, streaming: bool = False):
   """回傳 (顯示文字, 情緒代碼)。串流中會先藏起還沒收完的標記。"""
   text = _THINK.sub("", raw)
@@ -29,7 +51,12 @@ def clean_reply(raw: str, streaming: bool = False):
   text = _MOOD_TAG.sub("", text)
   if streaming:
     text = _PARTIAL_TAG.sub("", text)
-  return text.strip(), MOODS[tags[-1]] if tags else ""
+  return to_traditional(text.strip()), MOODS[tags[-1]] if tags else ""
+
+
+def with_mood(text: str, mood: str) -> str:
+  """把神情標記補回去。放進對話紀錄的回覆如果沒有標記，模型會跟著越來越少寫。"""
+  return f"{text}[{next(name for name, code in MOODS.items() if code == mood)}]"
 
 
 def speakable(text: str) -> str:

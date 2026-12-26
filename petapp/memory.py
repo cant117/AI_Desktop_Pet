@@ -59,7 +59,7 @@ def diary_prompt(name: str, persona: str, memory: dict, turns: list, day: date) 
   """回傳 (系統提示, 訊息)，請角色把這段對話寫成日記並更新印象。"""
   weekday = "一二三四五六日"[day.weekday()]
   return (
-      f"你是「{name}」，正在寫自己的日記。你的個性：\n{persona[:400]}\n\n只輸出 JSON，不要輸出其他文字。",
+      f"你是「{name}」，正在寫自己的日記。你的個性：\n{persona[:600]}\n\n只輸出 JSON，不要輸出其他文字。",
       f"今天是 {day_label(day)}（星期{weekday}）。\n\n"
       f"你目前記得的事：\n{json.dumps(memory, ensure_ascii=False)}\n\n"
       f"接下來發生的事：\n{transcript(turns, day)}\n\n"

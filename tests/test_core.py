@@ -25,8 +25,8 @@ from petapp import llm, local_ai, system, tts, weather
 from petapp.bond import DAILY_CAP, Bond
 from petapp.brain import is_bedtime
 from petapp.config import (
+    BUILTIN_CHARACTER,
     DEFAULTS,
-    DEFAULT_PERSONA,
     GIRL_TUNING,
     Config,
     decrypt_key,
@@ -46,8 +46,9 @@ from petapp.live2d import (
 from petapp.llm import Cancelled, LLMClient, LLMError
 from petapp import diary
 from petapp.memory import ReminderStore, check_changes, first_due, memory_prompt, merge_memory, parse_diary
+from petapp.persona import DEFAULT_CARD, clean_card, from_file, to_file
 from petapp.state import StateStore
-from petapp.text import SentenceSplitter, clean_reply, speakable
+from petapp.text import SentenceSplitter, clean_reply, speakable, to_traditional, with_mood
 from petapp.tools import TOOLS, ToolRunner, spoken_repeat, wants_action
 from petapp.voice import MAX_SPOKEN, TOO_LONG, Line, brighten, mouth_envelope
 
@@ -371,7 +372,10 @@ class LocalTest(unittest.TestCase):
       f.write("sk-old\n")
     config = Config(self.path("config.json"), self.path("key.txt"))
     self.assertEqual(config.persona("fish"), "芽衣")
-    self.assertEqual(config.persona("other"), DEFAULT_PERSONA)
+    self.assertIn("女僕小貓娘", config.persona("other"))
+    self.assertNotIn("2 月 22 日", config.persona("other"))
+    self.assertNotIn(DEFAULT_CARD["name"], json.dumps(config.card("other"), ensure_ascii=False))
+    self.assertIn(DEFAULT_CARD["name"], config.persona(BUILTIN_CHARACTER))
     self.assertEqual(config.voice("fish")["pitch"], 9)
     self.assertEqual(config.voice("other")["pitch"], GIRL_TUNING["pitch"])
     self.assertEqual(config.voice("other")["volume"], 40)  # 音量是共用的
@@ -589,6 +593,45 @@ class LocalTest(unittest.TestCase):
     open(self.path("empty.json"), "w").close()  # 空白檔案不能讓程式壞掉
     store.adopt_legacy_memory("c", self.path("empty.json"))
     self.assertEqual(StateStore(self.path("empty.json")).get("c")["journal"], {})
+
+  def test_simplified_leak_is_converted(self):
+    self.assertEqual(clean_reply("买东西要花钱，别记错块数[開心]")[0], "買東西要花錢，別記錯塊數")
+    self.assertEqual(to_traditional("皇后在公里外的台灣"), "皇后在公里外的台灣")  # 繁體也有的字不動
+    for text in ("「学校」念作がっこう", "这是一段主人特别要求写成简体中文的说明文字请不要转换它们"):
+      self.assertEqual(to_traditional(text), text)
+
+  def test_mood_goes_back_into_history(self):
+    for raw in ("好呀[開心]", "嗯[平靜]"):
+      self.assertEqual(with_mood(*clean_reply(raw)), raw)
+
+  def test_character_card(self):
+    card = clean_card(DEFAULT_CARD)
+    self.assertEqual(card, DEFAULT_CARD)  # 內建設定沒有超過長度或缺欄位
+    self.assertEqual(from_file(json.dumps(to_file(card)).encode()), card)
+    other = from_file(json.dumps({"spec": "chara_card_v2", "data": {
+        "name": "小夜", "description": "{{char}}是{{user}}的同學", "mes_example": "<START>{{user}}：嗨",
+        "extensions": {"ai_desktop_pet": "壞掉"}, "personality": 3,
+    }}).encode())
+    self.assertEqual((other["profile"], other["examples"]), ("小夜是主人的同學", "主人：嗨"))
+    self.assertEqual((other["personality"], other["lines"]["shy"]), ("", []))
+    for bad in (b"[]", b"{}", b"\xff\xfe", b'{"data": {"prompts": {}}}', b" " * (1024 * 1024 + 1)):
+      with self.assertRaises(ValueError):
+        from_file(bad)
+
+  def test_character_card_in_config(self):
+    config = Config(self.path("config.json"), self.path("none.txt"))
+    config.character("fish", create=True).update(name="小魚", persona="原本的人設")
+    self.assertEqual(config.persona("fish"), "原本的人設")
+    self.assertEqual(config.card("fish")["extra"], "原本的人設")
+    config.set_card("fish", DEFAULT_CARD)
+    config.save()
+    config = Config(self.path("config.json"), self.path("none.txt"))
+    self.assertEqual(config.card("fish"), DEFAULT_CARD)
+    self.assertNotIn("persona", config.character("fish"))
+    self.assertNotIn("對話範例", config.persona("fish", brief=True))
+    bond = Bond({"affinity": 50})
+    self.assertIn("討摸頭", bond.prompt(config.card("fish")["stages"]))
+    self.assertIn("偶爾撒嬌", bond.prompt(clean_card({})["stages"]))
 
   def test_bond(self):
     now = datetime(2026, 1, 1, 12)

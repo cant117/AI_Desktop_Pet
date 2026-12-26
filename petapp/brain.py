@@ -22,6 +22,7 @@ from .local_ai import is_builtin
 from .memory import ReminderStore, check_changes, memory_prompt, merge_memory
 from .state import StateStore
 from .system import idle_seconds
+from .text import with_mood
 from .tools import TOOL_NOTE, TOOL_RULE, ToolRunner, wants_action
 from .voice import ListenWorker, SpeechPlayer
 from .weather import WeatherError, fetch_weather
@@ -257,7 +258,7 @@ class Brain(QObject):
 
   @property
   def character_name(self) -> str:
-    name = self.config.character(self.folder).get("name")
+    name = self.config.card(self.folder)["name"]
     return name or list_characters().get(self.folder, self.folder)
 
   def select_character(self, folder: str) -> None:
@@ -322,7 +323,7 @@ class Brain(QObject):
         self.config.persona(self.folder),
         memory_prompt(self.memory, today),
         diary.recent(self.journal, today),
-        self.bond.prompt() if self.config["bond_enabled"] else "",
+        self.bond.prompt(self.config.card(self.folder)["stages"]) if self.config["bond_enabled"] else "",
         TOOL_RULE if tools else "",
         # 內建大腦的時間寫在訊息裡：開頭的提示不變，就不用每分鐘重讀一次
         clock=not is_builtin(self.config.chat_profile()),
@@ -382,8 +383,14 @@ class Brain(QObject):
     if self.is_thinking or self.speech.busy:
       return
     self._react("head" if mood == "shy" else "poke")
-    sulking = self.config["bond_enabled"] and self.bond.is_sulking
-    self.notice.emit(random.choice(SULK_LINES if sulking else TOUCH_LINES[mood]))
+    if self._is_sulking():
+      self.notice.emit(self._quick_line("sulk", SULK_LINES))
+    else:
+      self.notice.emit(self._quick_line(mood, TOUCH_LINES[mood]))
+
+  def _quick_line(self, kind: str, fallback: list) -> str:
+    """不經過 AI 的短句。角色沒有寫這一類時用通用的。"""
+    return random.choice(self.config.card(self.folder)["lines"][kind] or fallback)
 
   def idle_chat(self) -> None:
     if self.is_thinking or self.speech.busy or self._companion:
@@ -525,7 +532,7 @@ class Brain(QObject):
     if worker is not self._chat:
       return
     self._chat = None
-    self._remember(worker.remember, text)
+    self._remember(worker.remember, text, mood)
     self.replied.emit(text, mood)
     self._narrate(text, final=True)
 
@@ -587,11 +594,11 @@ class Brain(QObject):
     return CUSTOM_VOICE + voices[-1]["id"]
 
   # ----------------- 記憶 -----------------
-  def _remember(self, prompt: str, reply: str) -> None:
+  def _remember(self, prompt: str, reply: str, mood: str = "") -> None:
     # 只保留一問一答的文字，裁切時就不會留下半截的工具呼叫
     self.history += [
         {"role": "user", "content": prompt},
-        {"role": "assistant", "content": reply},
+        {"role": "assistant", "content": with_mood(reply, mood)},
     ]
     del self.history[: -2 * max(1, self.config["history_turns"])]
     if self.config["diary_enabled"]:
@@ -633,7 +640,7 @@ class Brain(QObject):
     worker = self._diary_worker = DiaryWorker(
         profile,
         self.character_name,
-        self.config.persona(self.folder),
+        self.config.persona(self.folder, brief=True),
         self.memory,
         turns,
         days[0],
@@ -816,9 +823,8 @@ class Brain(QObject):
       self._set_sleeping(False)
       if not self.focus_phase:
         self._react("greet")
-        lines = SULK_LINES if self._is_sulking() else WELCOME_LINES[self.bond.level[0]]
         self.mood_requested.emit("angry" if self._is_sulking() else "happy")
-        self._announce(random.choice(lines))
+        self._announce(self._welcome_line())
       return
     busy = self.is_thinking or self.speech.busy or self.focus_phase or self.companion_on
     if self.sleeping or idle >= 60 or busy:
@@ -832,7 +838,13 @@ class Brain(QObject):
         and is_bedtime(now, presence["bedtime"])
     ):
       self._bedtime_done = _logical_day(now)
-      self._announce(random.choice(BEDTIME_LINES))
+      self._announce(self._quick_line("bedtime", BEDTIME_LINES))
+
+  def _welcome_line(self) -> str:
+    if self._is_sulking():
+      return self._quick_line("sulk", SULK_LINES)
+    level = self.bond.level[0]
+    return self._quick_line("welcome_close" if level >= 45 else "welcome", WELCOME_LINES[level])
 
   def _is_sulking(self) -> bool:
     return self.config["bond_enabled"] and self.bond.is_sulking

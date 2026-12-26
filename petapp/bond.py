@@ -113,8 +113,10 @@ class Bond:
     data["mood"] = _clamp(data["mood"] + mood)
     return self.level[1] if self.level[0] > before[0] else None
 
-  def prompt(self) -> str:
+  def prompt(self, stages: dict = None) -> str:
+    """stages 是角色在各個關係階段的態度，沒寫的階段用通用的。"""
     _, name, attitude = self.level
+    attitude = ((stages or {}).get(name) or attitude).rstrip("。")
     return (
         f"【目前關係】：對主人的好感是「{name}」（{self.affinity}/100），{attitude}。"
         f"現在{self.mood_label}。請在不違背人設的前提下，讓語氣自然反映關係與心情，"

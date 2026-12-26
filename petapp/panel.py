@@ -6,6 +6,7 @@
 from datetime import date, datetime
 import json
 import os
+import re
 import time
 
 from PyQt6.QtCore import QEvent, QFile, QObject, Qt, QTime, QTimer, QUrl
@@ -48,7 +49,6 @@ from . import local_ai, tts
 from .brain import Brain
 from .config import (
     CUSTOM_VOICE,
-    DEFAULT_PERSONA,
     MODEL_DIR,
     PLAIN_TUNING,
     PROVIDERS,
@@ -57,6 +57,7 @@ from .config import (
     encrypt_key,
     new_id,
     new_profile,
+    write_json,
 )
 from .live2d import (
     BUILTIN,
@@ -72,6 +73,16 @@ from .live2d import (
 from .llm import LLMClient, is_local
 from .local_ai import is_builtin
 from .memory import MEMORY_FIELDS, REPEATS, first_due
+from .persona import (
+    DEFAULT_CARD,
+    FIELDS,
+    FILE_LIMIT,
+    LINES,
+    STAGES,
+    clean_card,
+    from_file,
+    to_file,
+)
 from .system import autostart_enabled, set_autostart
 from .theme import MENU_STYLE, PANEL_STYLE
 from .voice import VOICES
@@ -837,14 +848,45 @@ class PersonaPage(Page):
   def __init__(self, brain):
     super().__init__(brain)
     self._loading = False
+    self._folder, self._card = "", {}
     self.owner = hint("")
     self.body.addWidget(self.owner)
-    self.text = QTextEdit(acceptRichText=False)
-    self.text.textChanged.connect(self._changed)
-    self.body.addWidget(self.text, 1)
-    reset = QPushButton("換回預設人設")
+    load, save = QPushButton("匯入角色卡"), QPushButton("匯出角色卡")
+    reset = QPushButton(f"套用「{DEFAULT_CARD['name']}」的設定")
+    load.clicked.connect(self._import)
+    save.clicked.connect(self._export)
     reset.clicked.connect(self._reset)
-    self.body.addLayout(button_row(reset))
+    self.body.addLayout(button_row(load, save, reset))
+    self.status = QLabel("", objectName="status")
+    self.status.setWordWrap(True)
+    self.body.addWidget(self.status)
+
+    self.name = QLineEdit(maxLength=30)
+    self.name.textEdited.connect(self._changed)
+    self.form().addRow("名字", self.name)
+    self.fields = {}
+    for key, (label, example) in FIELDS.items():
+      self.body.addWidget(section(label))
+      self.fields[key] = self._box(example, 120)
+    self.length = hint("")
+    self.body.addWidget(self.length)
+
+    self.body.addWidget(section("不同關係階段的態度"))
+    self.body.addWidget(hint("好感度到了哪個階段，就用那一段的態度說話。留空會用通用的。"))
+    self.stage = QComboBox()
+    self.stage.addItems(STAGES)
+    self.stage.currentIndexChanged.connect(self._show_parts)
+    self.body.addWidget(self.stage)
+    self.stage_text = self._box("這個階段的他怎麼對待你", 70)
+
+    self.body.addWidget(section("即時短句"))
+    self.body.addWidget(hint("這些情況會直接說，不經過 AI。每行一句，隨機挑一句。留空會用通用的。"))
+    self.line = QComboBox()
+    for key, label in LINES.items():
+      self.line.addItem(label, key)
+    self.line.currentIndexChanged.connect(self._show_parts)
+    self.body.addWidget(self.line)
+    self.line_text = self._box("每行一句", 90)
 
     self.body.addWidget(section("回覆方式（所有角色共用）"))
     form = self.form()
@@ -865,27 +907,112 @@ class PersonaPage(Page):
     )
     brain.character_changed.connect(self.refresh)
 
+  def _box(self, example, height):
+    box = QTextEdit(acceptRichText=False, placeholderText=example)
+    box.setFixedHeight(height)
+    box.textChanged.connect(self._changed)
+    self.body.addWidget(box)
+    return box
+
   def refresh(self):
     self._loading = True
     self.owner.setText(
         f"正在編輯「{self.brain.character_name}」的人設，每個角色各自獨立。"
-        "描述個性、說話方式和對你的稱呼，下一句對話就會生效。"
+        "不用每格都填，下一句對話就會生效。"
     )
-    persona = self.config.persona(self.brain.folder)
-    if self.text.toPlainText().strip() != persona:
-      self.text.setPlainText(persona)
+    if self._folder != self.brain.folder:
+      set_status(self.status, "", "")
+    self._folder = self.brain.folder
+    self._card = card = self.config.card(self._folder)
+    self.name.setPlaceholderText(self.brain.character_name)
+    self._fill(self.name, card["name"])
+    for key, box in self.fields.items():
+      self._fill(box, card[key])
+    self._show_parts()
     self._loading = False
 
+  @staticmethod
+  def _fill(box, text):
+    """內容相同時不重設，才不會移動正在打字的游標。"""
+    is_line = isinstance(box, QLineEdit)
+    if (box.text() if is_line else box.toPlainText()).strip() != text:
+      box.setText(text) if is_line else box.setPlainText(text)
+
+  def _show_parts(self):
+    loading, self._loading = self._loading, True
+    self._fill(self.stage_text, self._card["stages"][self.stage.currentText()])
+    self._fill(self.line_text, "\n".join(self._card["lines"][self.line.currentData()]))
+    self._loading = loading
+    self._show_length()
+
+  def _show_length(self):
+    size = len(self.config.persona(self.brain.folder))
+    note = "，偏長，本機模型可能會變慢或忘記前面的對話" if size > 2000 else ""
+    self.length.setText(f"目前的設定約 {size} 字{note}。")
+
   def _changed(self):
-    if not self._loading:
-      character = self.config.character(self.brain.folder, create=True)
-      character["persona"] = self.text.toPlainText().strip()
-      self.brain.save_soon()
+    if self._loading:
+      return
+    self._card["name"] = self.name.text()
+    for key, box in self.fields.items():
+      self._card[key] = box.toPlainText()
+    self._card["stages"][self.stage.currentText()] = self.stage_text.toPlainText()
+    self._card["lines"][self.line.currentData()] = self.line_text.toPlainText().splitlines()
+    self._store()
+
+  def _store(self):
+    self.config.set_card(self.brain.folder, self._card)
+    self.brain.save_soon()
+    self._show_length()
+
+  def _replace(self, card, done):
+    self._card = card
+    self._store()
+    self.refresh()
+    set_status(self.status, done, "good")
+
+  def _confirm(self, name) -> bool:
+    answer = QMessageBox.question(
+        self,
+        "取代角色設定",
+        f"「{self.brain.character_name}」的名字和設定會換成「{name}」，現在的內容會被取代。"
+        "想保留的話請先匯出。確定嗎？\n\n外觀、聲音、記憶和日記不會變。",
+    )
+    return answer == QMessageBox.StandardButton.Yes
 
   def _reset(self):
-    answer = QMessageBox.question(self, "換回預設人設", "目前的人設文字會被取代，確定嗎？")
-    if answer == QMessageBox.StandardButton.Yes:
-      self.text.setPlainText(DEFAULT_PERSONA)
+    card = clean_card(DEFAULT_CARD)
+    if self._confirm(card["name"]):
+      self._replace(card, f"已套用「{card['name']}」的設定。")
+
+  def _import(self):
+    path, _ = QFileDialog.getOpenFileName(self, "選擇角色卡", "", "角色卡 (*.json)")
+    if not path:
+      return
+    try:
+      with open(path, "rb") as f:
+        card = from_file(f.read(FILE_LIMIT + 1))
+    except (OSError, ValueError) as e:
+      set_status(self.status, f"匯入失敗：{e}", "bad")
+      return
+    name = card["name"] or "檔案裡的角色"
+    if self._confirm(name):
+      self._replace(card, f"已匯入「{name}」。")
+
+  def _export(self):
+    card = {**self.config.card(self.brain.folder), "name": self.brain.character_name}
+    filename = re.sub(r'[\\/:*?"<>|]', "_", card["name"])
+    path, _ = QFileDialog.getSaveFileName(
+        self, "匯出角色卡", f"{filename}.json", "角色卡 (*.json)"
+    )
+    if not path:
+      return
+    try:
+      write_json(path, to_file(card))
+    except OSError as e:
+      set_status(self.status, f"匯出失敗：{e}", "bad")
+      return
+    set_status(self.status, "已匯出。裡面只有角色設定，沒有記憶、日記和金鑰。", "good")
 
 
 # ----------------- 外觀 -----------------

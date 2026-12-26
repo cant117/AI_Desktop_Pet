@@ -15,7 +15,8 @@ import tempfile
 from urllib.parse import quote
 import zipfile
 
-from .config import MODEL_DIR
+from .config import BUILTIN_CHARACTER, MODEL_DIR
+from .persona import DEFAULT_CARD
 
 MODEL_SUFFIX = ".model3.json"
 MOODS = {
@@ -35,8 +36,8 @@ MOOD_KEYWORDS = {
     "happy": ("开心", "開心", "笑", "happy", "smile", "love"),
 }
 
-BUILTIN = "builtin-cat"  # 內建貓耳少女，沒有匯入任何模型時使用
-BUILTIN_NAME = "內建貓娘"
+BUILTIN = BUILTIN_CHARACTER
+BUILTIN_NAME = DEFAULT_CARD["name"]
 
 DEFAULT_VIEW = {"zoom": 100, "x": 0, "y": 0}
 

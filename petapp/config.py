@@ -14,6 +14,7 @@ import uuid
 
 from .local_ai import PROVIDER as BUILTIN_AI
 from .local_ai import installed, is_builtin
+from .persona import DEFAULT_CARD, build_persona, clean_card
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if getattr(sys, "frozen", False):
@@ -35,18 +36,13 @@ ASSET_DIR = os.path.join(RESOURCE_DIR, "assets")
 HTML_PATH = os.path.join(RESOURCE_DIR, "web", "index.html")
 
 CONFIG_VERSION = 2
+BUILTIN_CHARACTER = "builtin-cat"  # 內建角色，沒有匯入任何模型時使用
 CUSTOM_VOICE = "custom:"  # 聲音設定以此開頭時，代表使用匯入的音色
 # 聲音的調整值：音調（Hz）、語速（%）、少女感（%，把共鳴往上移，見 voice.brighten）
 TUNING = ("pitch", "rate", "tone")
 GIRL_TUNING = {"pitch": -8, "rate": 3, "tone": 16}  # 預設聲音「曉伊少女」
 PLAIN_TUNING = {"pitch": 10, "rate": 6, "tone": 0}  # 其他聲音
 VOICE_FIELDS = ("role", *TUNING)  # 每個角色各自的聲音設定
-
-DEFAULT_PERSONA = (
-    "你是一隻傲嬌但體貼的桌面女僕小貓助理。說話簡短精煉（2句以內），句尾加喵~。\n"
-    "【語言規範】：必須全程使用繁體中文，嚴禁夾雜未翻譯的英文或日文拼音。\n"
-    "平時喜歡傲嬌吐槽主人，但心裡很在乎主人；摸頭時會害羞嘴硬，看主人打遊戲時會即興點評。"
-)
 
 # 服務商範本。model 留空代表請使用者按「取得模型列表」挑選，避免寫死會過期的名稱。
 # extra 會原樣併入請求內容，用來關閉思考模式（桌寵需要短而快的回覆）。
@@ -161,7 +157,7 @@ DEFAULTS = {
     },
     "briefing": {"enabled": True, "city": "", "last": ""},
     "hotkey": {"enabled": True, "keys": "Ctrl+Alt+P"},
-    # 每個角色的自訂內容：{資料夾: {"name", "view", "moods", "persona", "voice"}}
+    # 每個角色的自訂內容：{資料夾: {"name", "view", "moods", "card", "voice"}}
     "characters": {},
     "apps": {
         "minecraft": r"C:\XboxGames\Minecraft Launcher\Content\Minecraft.exe",
@@ -338,8 +334,39 @@ class Config:
       return self.data["characters"].setdefault(folder, {})
     return self.data["characters"].get(folder) or {}
 
-  def persona(self, folder: str) -> str:
-    return self.character(folder).get("persona") or DEFAULT_PERSONA
+  def card(self, folder: str) -> dict:
+    """角色的完整設定。名字和 Live2D 頁的顯示名稱是同一個。"""
+    character = self.character(folder)
+    own = character.get("card")
+    if not own and character.get("persona"):
+      own = {"extra": character["persona"]}  # 舊版只有一整段文字
+    card = clean_card(own)
+    default = DEFAULT_CARD["name"] if folder == BUILTIN_CHARACTER else ""
+    name = character.get("name") or default
+    if not build_persona(card):
+      card = clean_card(DEFAULT_CARD)
+      if folder != BUILTIN_CHARACTER:
+        # 還沒寫設定的角色先借用預設的，但不能自稱是別人，也不借用生日
+        lines = [x for x in card["profile"].splitlines() if "生日" not in x]
+        card["profile"] = "\n".join(lines)
+        text = json.dumps(card, ensure_ascii=False)
+        card = json.loads(text.replace(DEFAULT_CARD["name"], name or "小貓"))
+    card["name"] = name
+    return card
+
+  def set_card(self, folder: str, card: dict) -> None:
+    character = self.character(folder, create=True)
+    card = clean_card(card)
+    name = card.pop("name")
+    if name:
+      character["name"] = name
+    else:
+      character.pop("name", None)
+    character["card"] = card
+    character.pop("persona", None)
+
+  def persona(self, folder: str, brief: bool = False) -> str:
+    return build_persona(self.card(folder), brief)
 
   def voice(self, folder: str) -> dict:
     """角色的聲音。使用匯入的音色時，附上合成需要的服務資料。"""
