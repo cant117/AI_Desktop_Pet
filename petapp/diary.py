@@ -104,7 +104,8 @@ _COMMON_WORDS = {
     "主人", "今天", "知道", "怎麼", "哪裡", "哪個", "時候", "可以", "覺得", "因為", "所以",
     "之前", "以前", "上次", "日記", "現在", "已經", "真的", "喜歡", "告訴", "幫我", "提醒",
 }
-_ASKS_MEMORY = re.compile(r"記得|記不記|忘了|忘記|上次|之前|以前|那天|那次|[說提聊講]過|日記|叫什麼|哪一?天|幾號|生日|什麼時候")
+_ASKS_MEMORY = re.compile(r"記得|記不記|忘了|忘記|上次|之前|以前|那天|那次|[說提聊講]過|日記|叫什麼|哪一?天|幾號|生日.*嗎|什麼時候")
+_ASKS_BIRTHDAY = re.compile(r"我的?生日.*(?:哪|幾|什麼時候|嗎|[?？])|(?:記得|知道).*我的?生日")
 
 
 def _tokens(text: str) -> dict:
@@ -212,7 +213,6 @@ def recall(journal: dict, text: str, today: date) -> str:
     found += [item for item in _parts(inside) if item not in found]
     # 「上週說的旅行」可能寫在別天，也一起找
     found += [item for item in search(journal, text) if item not in found]
-    asking = True
   else:
     query = pin_dates(text, today)
     if re.search(r"今[天晚]", text):  # 之前寫的「12月26日要交報告」，到那天就用得上
@@ -223,9 +223,31 @@ def recall(journal: dict, text: str, today: date) -> str:
         "（你翻了自己的日記，找到這些內容。和主人這句話有關才自然地提起。"
         f"主人問的事如果裡面沒寫到，就老實說想不起來，不要編造：\n{_render(_clip(found, RECALL_CHARS))}）\n"
     )
-  if asking:
-    return "（先看你對主人的長期印象和剛才的對話，裡面有答案就直接回答。日記裡沒有找到相關的紀錄，如果都沒有，就老實說想不起來，不要編造。）\n"
   return ""
+
+
+def _related(text: str, facts: list) -> list:
+  """長期印象裡和這句話有關的事。"""
+  words = {word for word, weight in _tokens(text).items() if weight >= 1}
+  return [fact for fact in facts if words & _tokens(fact).keys()]
+
+
+def unsure(text: str, found: str, facts: list, talked: str, today: date) -> str:
+  """主人問起往事、日記裡卻沒有時的提醒。要放在主人的話後面，小模型才會記得不要編造。"""
+  if found:
+    return ""
+  if not (_ASKS_MEMORY.search(text) or _ASKS_BIRTHDAY.search(text) or mentioned_days(text, today)):
+    return ""
+  if re.search(r"[你妳]", text) and not re.search(r"我|記得|忘|昨|前|上次|那[天次]", text):
+    return ""  # 問的是角色自己的事，例如「你生日是哪一天」
+  related = _related(text, facts)
+  if related:
+    return f"\n（你記得主人的這些事：{'、'.join(related[:4])}。裡面有答案就直接告訴主人，沒有才說不記得，不要猜。）"
+  if _ASKS_BIRTHDAY.search(text) and "生日" not in talked:
+    return "\n（你不知道主人的生日是哪一天，你自己的生日不是主人的生日。直接說你不知道，請主人告訴你。）"
+  if mentioned_days(text, today):
+    return "\n（那天的日記是空的，你不知道主人那天做了什麼。剛才的對話裡沒有提到的話，就直接說你不記得，不要猜。）"
+  return "\n（主人問的如果是主人自己的事，剛才的對話裡也沒有提到，就老實說沒有找到、想不起來，不要猜。）"
 
 
 # ----------------- 寫日記 -----------------

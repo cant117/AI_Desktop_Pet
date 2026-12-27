@@ -15,6 +15,7 @@ import uuid
 from .local_ai import PROVIDER as BUILTIN_AI
 from .local_ai import installed, is_builtin
 from .persona import DEFAULT_CARD, build_persona, clean_card
+from .relation import RELATIONS, allowed, clean_relation, relation_prompt
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if getattr(sys, "frozen", False):
@@ -145,10 +146,13 @@ DEFAULTS = {
         "auto_hide_controls": True,
         "position": None,
     },
-    "idle_chat": {"enabled": True, "minutes": 30, "allow_screen": True},
+    "birthday": "",  # 主人的生日，例如「3月15日」。空字串 = 從印象本裡找
+    "idle_chat": {"enabled": True, "minutes": 30, "allow_screen": True, "quiet_fullscreen": True},
     "companion_seconds": 20,
     "bond_enabled": True,
     "focus": {"work": 25, "rest": 5, "rounds": 4},
+    "ambience": {"sound": "rain", "volume": 40, "with_focus": False},
+    "gomoku_level": 1,
     "presence": {
         "enabled": True,
         "away_minutes": 10,
@@ -157,7 +161,7 @@ DEFAULTS = {
     },
     "briefing": {"enabled": True, "city": "", "last": ""},
     "hotkey": {"enabled": True, "keys": "Ctrl+Alt+P"},
-    # 每個角色的自訂內容：{資料夾: {"name", "view", "moods", "card", "voice"}}
+    # 每個角色的自訂內容：{資料夾: {"name", "view", "moods", "card", "relation", "voice"}}
     "characters": {},
     "apps": {
         "minecraft": r"C:\XboxGames\Minecraft Launcher\Content\Minecraft.exe",
@@ -366,7 +370,22 @@ class Config:
     character.pop("persona", None)
 
   def persona(self, folder: str, brief: bool = False) -> str:
-    return build_persona(self.card(folder), brief)
+    card = self.card(folder)
+    builtin = folder == BUILTIN_CHARACTER
+    relation = relation_prompt(self.relation(folder), card, builtin, DEFAULT_CARD["name"])
+    return "\n".join(filter(None, (build_persona(card, brief), relation)))
+
+  def relation(self, folder: str) -> dict:
+    return clean_relation(self.character(folder).get("relation"), folder == BUILTIN_CHARACTER)
+
+  def set_relation(self, folder: str, kind: str, text: str) -> None:
+    """text 和範本相同時不存，之後更新範本才會跟著變。"""
+    if text.strip() == RELATIONS[kind][1]:
+      text = ""
+    self.character(folder, create=True)["relation"] = {"kind": kind, "text": text.strip()}
+
+  def can_choose(self, folder: str, kind: str) -> bool:
+    return allowed(kind, self.card(folder), folder == BUILTIN_CHARACTER, DEFAULT_CARD["name"])
 
   def voice(self, folder: str) -> dict:
     """角色的聲音。使用匯入的音色時，附上合成需要的服務資料。"""

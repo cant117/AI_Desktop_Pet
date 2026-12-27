@@ -23,6 +23,10 @@ _UNKNOWN_TAG = re.compile(r"\[[\u4e00-\u9fff]{2,4}\]")  # 模型自己發明的�
 _THINK = re.compile(r"<think>[\s\S]*?(?:</think>|$)")
 _PARTIAL_TAG = re.compile(r"(?:\\|[\[【][^\[\]【】]{0,3}\\?|<[a-z]{0,5})$")
 
+# 小模型有時會像寫小說，把整句話放進「」裡
+_WHOLE_QUOTE = re.compile(r"^((?:（[^（）]*）\s*)*)「((?:[^「」]|「[^「」]*」)*)」$")
+_OPEN_QUOTE = re.compile(r"^((?:（[^（）]*）\s*)*)「(?=(?:[^「」]|「[^「」]*」?)*$)")
+
 
 def _is_simplified(char: str) -> bool:
   return "\u4e00" <= char <= "\u9fff" and not char.encode("big5", "ignore")
@@ -48,13 +52,22 @@ def to_traditional(text: str) -> str:
   return text.translate(str.maketrans(chars, output[:size])) if size == len(chars) else text
 
 
-def clean_reply(raw: str, streaming: bool = False):
+def clean_reply(raw: str, streaming: bool = False, name: str = ""):
   """回傳 (顯示文字, 情緒代碼)。串流中會先藏起還沒收完的標記。"""
   text = re.sub(r"\\([\[\]])", r"\1", _THINK.sub("", raw))  # 有時會寫成 \[開心\]
   tags = _MOOD_TAG.findall(text)
   text = _UNKNOWN_TAG.sub("", _MOOD_TAG.sub("", text))
   if streaming:
     text = _PARTIAL_TAG.sub("", text)
+  text = text.strip()
+  if name:  # 小模型有時會像寫劇本，先寫自己的名字
+    for colon in "：:":
+      text = text.removeprefix(name + colon).lstrip()
+    if streaming and name.startswith(text):
+      text = ""
+  text = _WHOLE_QUOTE.sub(r"\1\2", text.strip())
+  if streaming:
+    text = _OPEN_QUOTE.sub(r"\1", text)
   return to_traditional(text.strip()), MOODS[tags[-1]] if tags else ""
 
 

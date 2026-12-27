@@ -69,6 +69,7 @@ QListWidget#nav::item {{ padding: 10px 14px; border-radius: 8px; margin-bottom: 
 QListWidget#nav::item:hover {{ background: #F6DCE4; }}
 QListWidget#nav::item:selected {{ background: {ROSE}; color: white; }}
 
+QTextEdit#talk {{ font-size: 14px; padding: 6px 8px; }}
 QLabel#title {{ font-size: 20px; font-weight: 600; }}
 QLabel#section {{ font-size: 14px; font-weight: 600; padding-top: 10px; }}
 QLabel#hint {{ color: {MUTED}; font-size: 12px; }}

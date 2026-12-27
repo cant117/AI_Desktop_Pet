@@ -19,6 +19,7 @@ EFFECTS = {
     "cry": (0, -5, 0),
     "greet": (1, 5, 3600),
     "focus": (2, 5, 0),
+    "play": (1, 6, 600),
 }
 DAILY_CAP = 15  # 每天最多增加的好感，避免一直點就滿
 CALM = 60  # 心情會慢慢回到這個值
@@ -73,8 +74,8 @@ class Bond:
   def is_sulking(self) -> bool:
     return self.mood < 30
 
-  def settle(self, now: datetime = None) -> None:
-    """依經過的時間調整：心情慢慢平復，太久沒理他會失落。"""
+  def settle(self, now: datetime = None) -> int:
+    """心情會慢慢平復。沒來的日子不扣好感，回傳隔了幾天沒見。"""
     now = now or datetime.now()
     data = self.data
     try:
@@ -82,14 +83,11 @@ class Bond:
     except ValueError:
       hours = 0
     data["seen"] = now.isoformat(timespec="seconds")
-    if hours >= 48:  # 隔一天沒聊很正常，兩天以上才會失落
-      days = int(hours // 24) - 1
-      data["affinity"] = _clamp(data["affinity"] - min(5, days))
-      data["mood"] = max(15.0, CALM - 15.0 * days)
-    elif hours > 0:
+    if hours > 0:
       step = hours * RECOVER_PER_HOUR
       gap = CALM - data["mood"]
       data["mood"] += max(-step, min(step, gap))
+    return max(0, int(hours // 24))
 
   def react(self, kind: str, now: datetime = None):
     """套用一次互動。升級時回傳新的關係名稱，否則回傳 None。"""

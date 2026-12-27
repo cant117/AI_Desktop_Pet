@@ -285,7 +285,7 @@ class Server:
     self._job = None
     self._model = ""
     self._on_gpu = False
-    self._gpu_failed = False
+    self._gpu_failed = self._gpu_crashed = False
     self._url = self._key = ""
     self._used = 0.0
 
@@ -296,6 +296,19 @@ class Server:
 
   def touch(self) -> None:
     self._used = time.monotonic()
+
+  def crashed(self) -> bool:
+    """回覆到一半斷線時，確認是不是模型自己當掉了。是的話，先改用處理器重新啟動。"""
+    with self._lock:
+      process = self._process
+      if process is None:
+        return False
+      try:
+        process.wait(2)
+      except subprocess.TimeoutExpired:
+        return False
+      self._gpu_crashed = self._gpu_crashed or self._on_gpu  # 多半是遊戲把顯示卡的記憶體用完了
+      return True
 
   def ensure(self, model: str, cancelled=lambda: False) -> tuple:
     """確定模型已經可以使用，回傳 (網址, 金鑰)。"""
@@ -362,7 +375,7 @@ class Server:
 
   def _pick_device(self, memory: int) -> str:
     """有夠大的獨立顯示卡才使用，內建顯示不一定比處理器快。"""
-    if not self.use_gpu or self._gpu_failed:
+    if not self.use_gpu or self._gpu_failed or self._gpu_crashed:
       return "none"
     try:
       listing = subprocess.run(
@@ -390,10 +403,12 @@ class Server:
   def stop_if_idle(self) -> None:
     if self.running and time.monotonic() - self._used > IDLE_SECONDS:
       self.stop()
+      self._gpu_crashed = False  # 下次再試試看顯示卡
 
   def set_gpu(self, enabled: bool) -> None:
     if enabled != self.use_gpu:
-      self.use_gpu, self._gpu_failed = enabled, False
+      self.use_gpu = enabled
+      self._gpu_failed = self._gpu_crashed = False
       self.stop()  # 下次使用時以新的方式啟動
 
 

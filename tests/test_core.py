@@ -20,10 +20,13 @@ import zipfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PIL import Image
+from PyQt6.QtCore import QCoreApplication
+import requests
 
 from petapp import llm, local_ai, system, tts, weather
 from petapp.bond import DAILY_CAP, Bond
-from petapp.brain import is_bedtime
+from petapp import companion, gomoku, relation, stories
+from petapp.brain import Brain, is_bedtime
 from petapp.config import (
     BUILTIN_CHARACTER,
     DEFAULTS,
@@ -57,7 +60,7 @@ from petapp.text import (
     to_traditional,
     with_mood,
 )
-from petapp.tools import TOOLS, ToolRunner, may_need_tool, spoken_repeat, wants_action
+from petapp.tools import TOOLS, ToolRunner, may_need_tool, obvious_tools, spoken_repeat, wants_action, wants_focus
 from petapp.workers import ChatWorker
 from petapp.voice import MAX_SPOKEN, TOO_LONG, Line, brighten, mouth_envelope
 
@@ -540,6 +543,13 @@ class LocalTest(unittest.TestCase):
     self.assertEqual([for_history(x) for x in ("嗯…", "欸嘿嘿，好呀", "啊哈哈")], ["嗯…", "欸嘿嘿，好呀", "啊哈哈"])
     self.assertEqual(to_traditional("想吃什么？十分鐘后，皇后和老么"), "想吃什麼？十分鐘後，皇后和老么")
     self.assertEqual(clean_reply("加油！[鼓勵]"), ("加油！", ""))
+    for raw, text in (("「好的，主人。」[開心]", "好的，主人。"), ("（抬頭）\n「好～」", "（抬頭）\n好～"),
+                      ("「甲」是乙", "「甲」是乙"), ("「甲」和「乙」", "「甲」和「乙」"), ("「他說「好」喔」", "他說「好」喔")):
+      self.assertEqual(clean_reply(raw)[0], text)
+    self.assertEqual(clean_reply("曉妤：「好喔」", name="曉妤")[0], "好喔")
+    self.assertEqual(clean_reply("曉妤好開心", name="曉妤")[0], "曉妤好開心")
+    self.assertEqual(clean_reply("曉妤", streaming=True, name="曉妤")[0], "")
+    self.assertEqual(clean_reply("（抬頭）「好的，主", streaming=True)[0], "（抬頭）好的，主")
     self.assertEqual(clean_reply("歡迎回來～（開心）"), ("歡迎回來～", "happy"))
     self.assertEqual(clean_reply("設好了\\[開心\\]"), ("設好了", "happy"))
     for end in ("\\", "\\[", "\\[開", "\\[開心", "\\[開心\\"):
@@ -690,8 +700,22 @@ class LocalTest(unittest.TestCase):
     diary.add_entry(journal, "2026-12-10", "20:30", "屋頂用紅色的磚。")
     self.assertIn("磚", diary.recall(journal, "minecraft 好好玩", today))  # 同一天的下一段
     self.assertEqual(diary.recall(journal, "你好呀", today), "")
-    self.assertIn("沒有找到", diary.recall(journal, "你記得我的手機型號嗎", today))
-    self.assertIn("沒有找到", diary.recall({}, "昨天聊了什麼", today))
+    facts = ["12月30日要交專題報告", "養過一隻倉鼠"]
+    for text, known, hint in (
+        ("你記得我的手機型號嗎", facts, "沒有找到"),
+        ("昨天聊了什麼", facts, "那天的日記是空的"),
+        ("我生日是哪一天", facts, "不知道主人的生日"),
+        ("我生日是哪一天", ["生日是5月3日"], "5月3日"),
+        ("我專題什麼時候要交", facts, "12月30日"),
+        ("我養過什麼動物你記得嗎", facts, "倉鼠"),
+        ("今天是我生日", facts, ""),
+        ("你生日是哪一天", facts, ""),
+        ("你好呀", facts, ""),
+    ):
+      self.assertEqual(diary.recall({}, text, today), "")
+      note = diary.unsure(text, "", known, "", today)
+      self.assertTrue(hint in note and bool(hint) == bool(note), (text, note))
+    self.assertEqual(diary.unsure("昨天聊了什麼", "有找到", [], "", today), "")
     self.assertIn("報告", diary.recent(journal, today))
     self.assertNotIn("布丁", diary.recent(journal, today))
     for i in range(400):
@@ -779,7 +803,9 @@ class LocalTest(unittest.TestCase):
     self.assertTrue(bond.is_sulking)
     before = bond.affinity
     bond.settle(now + timedelta(days=30))
-    self.assertEqual(bond.affinity, before - 5)
+    self.assertEqual(bond.settle(now + timedelta(days=30, hours=30)), 1)
+    self.assertEqual(bond.affinity, before)  # 沒空來不扣好感，也不會鬧彆扭
+    self.assertFalse(bond.is_sulking)
 
   def test_reminders(self):
     store = ReminderStore(self.path("r.json"))
@@ -1099,7 +1125,7 @@ class LocalAITest(unittest.TestCase):
     self.assertTrue(config.can_chat())
 
   def test_repeat_comes_from_the_request(self):
-    for text, repeat in (("每天早上八點叫我起床", "daily"), ("平日七點叫我", "weekdays"), ("明天八點叫我", "")):
+    for text, repeat in (("每天早上八點叫我起床", "daily"), ("平日七點叫我", "weekdays"), ("明天八點叫我", ""), ("每週三三點提醒我", "weekly")):
       self.assertEqual(spoken_repeat(text), repeat)
     with tempfile.TemporaryDirectory() as folder:
       store = ReminderStore(os.path.join(folder, "r.json"))
@@ -1108,11 +1134,255 @@ class LocalAITest(unittest.TestCase):
       )
       self.assertEqual(store.items()[0]["repeat"], "daily")
 
+      def due(request, **arguments):
+        for item in store.items():
+          store.remove(item["id"])
+        ToolRunner({}, None, store, request=request)("set_reminder", {"content": "x", "time": "15:00", **arguments})
+        item = store.items()[0]
+        return datetime.fromisoformat(item["due"]), item["repeat"]
+
+      when, repeat = due("每週三下午三點提醒我開會", weekday=3)  # 模型沒有填 repeat
+      self.assertEqual((when.isoweekday(), repeat), (3, "weekly"))
+      when, repeat = due("星期天下午三點提醒我")
+      self.assertEqual((when.isoweekday(), repeat), (7, ""))
+      when, _ = due("明天下午三點提醒我", weekday=5)  # 主人沒說過星期，不採用
+      self.assertLessEqual(when - datetime.now(), timedelta(days=1))
+      when, _ = due("下週三下午三點提醒我")
+      self.assertEqual(when.isoweekday(), 3)
+      self.assertNotEqual(when.isocalendar()[:2], datetime.now().isocalendar()[:2])
+
+  def test_obvious_requests_do_not_depend_on_the_model(self):
+    for text, calls in (
+        ("我要專心 40 分鐘", [("start_focus", {"minutes": 40})]),
+        ("我要專心讀書了", [("start_focus", {})]),
+        ("陪我專心工作一下", [("start_focus", {})]),
+        ("看看我的螢幕", [("look_at_screen", {})]),
+        ("你幫我看一下螢幕", [("look_at_screen", {})]),
+        ("不要看我的螢幕", []), ("我看螢幕看到眼睛痛", []), ("你看得到我的螢幕嗎", []),
+        ("我今天很專心", []), ("我想專心可是做不到", []), ("我要專心讀書，十分鐘後提醒我喝水", []), ("謝謝你的提醒", []),
+    ):
+      self.assertEqual(obvious_tools(text), calls, text)
+    self.assertTrue(wants_focus("陪我專心工作") and not wants_focus("我今天很專心喔"))
+
+  def test_answers_again_after_the_model_crashes(self):
+    lines = b'data: {"choices":[{"delta":{"content":"\xe5\xa5\xbd"},"finish_reason":"stop"}]}\n'
+    class Reply:
+      status_code = 200
+      def __init__(self, *parts): self.parts = parts
+      def close(self): pass
+      def iter_lines(self, chunk_size=1):
+        for part in self.parts:
+          if part is None:
+            raise requests.exceptions.ChunkedEncodingError()
+          yield part.strip()
+    client = LLMClient({"provider": "builtin", "kind": "openai", "model": "m", "base_url": "http://127.0.0.1"})
+    ask = lambda *replies: mock.patch.object(client, "_http", side_effect=list(replies))
+    talk = lambda: client.chat("s", [{"role": "user", "content": "嗨"}], on_text=lambda text: None)
+    with mock.patch.object(local_ai.server, "crashed", return_value=True):
+      with ask(Reply(None), Reply(lines)):
+        self.assertEqual(talk(), "好")
+      partly = lines.replace(b',"finish_reason":"stop"', b"")
+      with ask(Reply(partly, None), Reply(lines)), self.assertRaisesRegex(LLMError, "中斷"):
+        talk()  # 已經說出一半就不重來，免得重複念
+
   def test_wants_action(self):
     for text in ("十分鐘後提醒我喝水", "幫我打開 YouTube", "我要專心讀書", "電腦好卡"):
       self.assertTrue(wants_action(text), text)
     for text in ("你好", "今天好累", "台灣最高的山是哪座？"):
       self.assertFalse(wants_action(text), text)
+
+
+class CompanionTest(unittest.TestCase):
+
+  def test_crisis(self):
+    for text in ("我想死", "我不想活了", "活著好像沒意義", "想傷害自己", "朋友說他想自殺", "真想消失算了", "好想去死"):
+      self.assertTrue(companion.in_crisis(text), text)
+    for text in ("笑死我了", "好想死你了", "作業多到累死", "隊友一直自殺", "我還不想死", "這部電影的主角自殺了", "檔案消失了"):
+      self.assertFalse(companion.in_crisis(text), text)
+
+  def test_cares_are_mentioned_once_per_stage(self):
+    cares, note = {}, "12月30日要交專題報告"
+    notes = [note, "12月1日看了電影", "5月3日是媽媽生日", "想學吉他"]
+    companion.track(cares, notes, date(2026, 12, 27))
+    self.assertEqual(cares, {note: ""})
+    self.assertEqual(companion.due_cares(cares, date(2026, 12, 28)), [])
+    for day, stage in ((29, "before"), (30, "today"), (31, "after")):
+      due = companion.due_cares(cares, date(2026, 12, day))
+      self.assertEqual(due, [(note, stage)])
+      cares.update(due)
+      self.assertEqual(companion.due_cares(cares, date(2026, 12, day)), [])
+    self.assertEqual(companion.due_cares({note: "today"}, date(2027, 1, 2)), [(note, "after")])  # 跨年
+    self.assertEqual(companion.due_cares({note: ""}, date(2027, 1, 9)), [])  # 太久以前就不問了
+    companion.track(cares, [], date(2026, 12, 31))
+    self.assertEqual(cares, {})
+
+  def test_special_days(self):
+    self.assertEqual(companion.find_birthday(["媽媽生日是5月3日", "主人的生日是 3月15日"]), (3, 15))
+    self.assertIsNone(companion.find_birthday(["貓的生日是5月3日", "喜歡 3/15 這個數字"]))
+    self.assertIsNone(companion.parse_birthday("13月40日"))
+    self.assertEqual(companion.own_birthday(DEFAULT_CARD["profile"]), (2, 22))
+    met = date(2026, 1, 1)
+
+    def days(*day, **known):
+      return "".join(companion.special_days(date(*day), met, **known))
+
+    self.assertIn("主人的生日", days(2026, 3, 15, birthday=(3, 15)))
+    self.assertIn("主人的生日", days(2027, 2, 28, birthday=(2, 29)))
+    self.assertIn("媽媽", days(2026, 5, 3, facts=["媽媽生日是5月3日", "姊姊生日不知道"]))
+    self.assertIn("滿 100 天", days(2026, 4, 11))
+    self.assertIn("滿 1 年", days(2027, 1, 1))
+    self.assertEqual(days(2026, 3, 16, birthday=(3, 15)), "")
+    for day, name in (((2026, 2, 16), "除夕"), ((2026, 2, 17), "農曆新年"), ((2027, 9, 15), "中秋節"), ((2050, 12, 25), "聖誕節")):
+      self.assertEqual(companion.festival(date(*day)), name)
+
+  def test_stories(self):
+    progress, day, seen = stories.new_progress(), date(2026, 1, 1), []
+    for i in range(60):
+      stories.advance(progress, day + timedelta(days=i), 20, False)
+      before = dict(progress)
+      stories.advance(progress, day + timedelta(days=i), 20, False)  # 同一天不會前進
+      self.assertEqual(progress, before)
+      if progress["id"] and progress["id"] not in seen:
+        seen.append(progress["id"])
+    self.assertEqual(progress["id"], "")
+    self.assertTrue(all(stories.STORIES[key][1] <= 20 and not stories.STORIES[key][2] for key in seen))
+    stories.advance(progress, day + timedelta(days=61), 100, True)  # 關係變近，又有新的故事
+    self.assertTrue(progress["id"])
+    self.assertIn("今天：", stories.about_life(progress, "你今天過得怎麼樣？"))
+    self.assertEqual(stories.about_life(progress, "今天天氣如何"), "")
+    self.assertIn("小綠", stories.about_life(progress, "你的盆栽還好嗎"))
+    self.assertEqual(stories.clean_progress({"id": "plant", "part": 99, "done": [1, "x"]})["part"], 3)
+    self.assertEqual(stories.clean_progress("壞掉"), stories.new_progress())
+
+  def test_relation(self):
+    def card(profile, **more):
+      return clean_card({"name": "小夜", "profile": profile, **more})
+
+    def can_love(card, builtin=False):
+      return relation.allowed("lover", card, builtin, DEFAULT_CARD["name"])
+
+    for profile in ("25 歲的插畫家", "二十五歲，10 歲時搬到台北", "年齡：30", "24歲，有一個10歲的弟弟", "24 years old", "26歲的高中老師，妹妹 12 歲"):
+      self.assertTrue(can_love(card(profile)), profile)
+    for profile in ("", "17 歲", "十七歲", "插畫家", "300 歲，外表 12 歲", "20 歲的高中生", "18歲，未成年", "16 years old"):
+      self.assertFalse(can_love(card(profile)), profile)
+    self.assertFalse(can_love(card("25 歲", extra="其實只有 15 歲")))
+    self.assertFalse(can_love(card("25 歲"), builtin=True))
+    self.assertFalse(can_love(clean_card({**DEFAULT_CARD, "profile": "25 歲", "extra": ""})))
+
+  def test_relation_in_config(self):
+    with tempfile.TemporaryDirectory() as folder:
+      path = os.path.join(folder, "config.json")
+      config = Config(path, os.path.join(folder, "none.txt"))
+      self.assertIn("妹妹", config.persona(BUILTIN_CHARACTER))
+      config.set_relation(BUILTIN_CHARACTER, "lover", "你們在交往")  # 直接改設定檔也一樣不行
+      self.assertNotIn("交往", config.persona(BUILTIN_CHARACTER))
+      config.set_relation(BUILTIN_CHARACTER, "sister", "你是主人的情人")
+      self.assertIn("都不談戀愛", config.persona(BUILTIN_CHARACTER))
+      config.set_card("fox", {"name": "阿狐", "profile": "25 歲的書店老闆"})
+      config.set_relation("fox", "lover", relation.RELATIONS["lover"][1])
+      self.assertEqual(config.relation("fox")["text"], "")  # 和範本一樣就不另外存
+      self.assertIn("正在交往", config.persona("fox"))
+      config.set_relation("fox", "lover", "剛開始交往，還很害羞")
+      config.save()
+      config = Config(path, os.path.join(folder, "none.txt"))
+      self.assertIn("還很害羞", config.persona("fox"))
+      config.set_card("fox", {"name": "阿狐", "profile": "16 歲的高中生"})
+      self.assertNotIn("害羞", config.persona("fox"))
+      self.assertIn("都不談戀愛", config.persona("fox"))
+
+  def test_gomoku(self):
+    board = gomoku.Board()
+    for i in range(4):
+      board.place(3 + i, 7, gomoku.YOU)
+      board.place(3 + i, 2, gomoku.PET)
+    self.assertFalse(board.place(3, 7, gomoku.PET))
+    self.assertIn(gomoku.choose(board, 0), ((2, 2), (7, 2)))  # 能贏就會贏
+    board.cells[2][3] = 0
+    self.assertIn(gomoku.choose(board, 2), ((2, 7), (7, 7)))  # 對方差一顆就要擋
+    board.place(7, 7, gomoku.YOU)
+    self.assertEqual((board.winner, len(board.line)), (gomoku.YOU, 5))
+    self.assertFalse(board.place(0, 0, gomoku.PET))
+    board.undo()
+    self.assertFalse(board.is_over)
+
+
+class BrainTest(unittest.TestCase):
+  """開口的時機與話題，不會真的呼叫 AI。"""
+
+  @classmethod
+  def setUpClass(cls):
+    cls.app = QCoreApplication.instance() or QCoreApplication([])
+
+  def setUp(self):
+    self.temp = tempfile.TemporaryDirectory()
+    folder = self.temp.name
+    config = Config(os.path.join(folder, "config.json"), os.path.join(folder, "none.txt"))
+    config["profiles"].append(new_profile("ollama", id="x", model="m"))
+    config["chat_profile"] = "x"
+    config["voice"]["enabled"] = False
+    config["briefing"]["enabled"] = False
+    config["presence"]["bedtime_enabled"] = False
+    config["appearance"]["model"] = BUILTIN_CHARACTER
+    self.brain = Brain(
+        config, ReminderStore(os.path.join(folder, "r.json")), StateStore(os.path.join(folder, "s.json"))
+    )
+    self.brain.state["celebrated"] = diary.logical_day(datetime.now()).isoformat()
+    self.idle, self.full, self.asked = 0, False, []
+    self.brain.idle_seconds = lambda: self.idle
+    self.brain.is_fullscreen = lambda: self.full
+    self.brain._ask = lambda prompt, hint, **extra: self.asked.append((prompt, extra))
+
+  def tearDown(self):
+    self.brain.close()
+    self.temp.cleanup()
+
+  def test_waits_for_a_pause(self):
+    self.brain._on_idle()
+    self.idle = 1
+    self.brain.check_presence()
+    self.assertEqual(self.asked, [])  # 還在打字
+    self.idle, self.full = 20, True
+    self.brain.check_presence()
+    self.assertEqual(self.asked, [])  # 全螢幕
+    self.full = False
+    self.brain.check_presence()
+    self.assertEqual(len(self.asked), 1)
+    self.brain.check_presence()
+    self.assertEqual(len(self.asked), 1)  # 說過就等下一次
+
+  def test_topics_care_about_the_user_first(self):
+    today = diary.logical_day(datetime.now())
+    note = f"{diary.day_label(today)}要面試"
+    self.brain.set_memory({**self.brain.memory, "notes": [note]})
+    self.brain.state["celebrated"] = ""
+    self.brain.config["birthday"] = diary.day_label(today)
+    for expected in (note, "主人的生日", "你自己的生活"):
+      prompt, _, done = self.brain._topic()
+      self.assertIn(expected, prompt)
+      done()
+    prompt, _, _ = self.brain._topic()
+    self.assertNotIn("把你忘了", prompt)
+
+  def test_crisis_always_shows_help(self):
+    self.brain.send("我不想活了")
+    prompt, extra = self.asked[-1]
+    self.assertIn("1925", extra["help_text"])
+    self.assertFalse(extra["tools"])
+    self.assertEqual(extra["remember"], "我不想活了")
+    self.brain.send("沒有人懂我")
+    self.assertIn("繼續認真", self.asked[-1][0])
+    del self.brain._ask
+    shown = []
+    self.brain.help_offered.connect(shown.append)
+    self.brain.config["chat_profile"] = ""  # 沒有設定 AI 也要看得到
+    self.brain.send("我不想活了")
+    self.assertEqual(shown, [companion.HELP])
+
+  def test_letter_is_written_once(self):
+    self.brain.bond.data["affinity"] = 44.5
+    self.brain._react("chat")
+    self.assertIn("心裡話", "".join(self.brain.journal.values()))
+    self.assertFalse(self.brain._write_letter("親近"))
 
 
 if __name__ == "__main__":

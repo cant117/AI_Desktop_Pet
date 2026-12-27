@@ -8,6 +8,7 @@ import os
 import re
 from urllib.parse import urlparse
 import webbrowser
+from datetime import datetime, timedelta
 
 from PIL import ImageGrab
 import psutil
@@ -116,7 +117,11 @@ _WANTS_ACTION = re.compile(
 
 
 _WANTS_LOOK = re.compile(r"螢幕|畫面|我在(?:幹嘛|幹什麼|做什麼|看什麼|玩什麼)|look_at_screen")
-# 人設很長時，Ollama 的小模型幾乎不會呼叫工具，所以先用這段簡短的提示單獨問一次
+_LOOK_NOW = re.compile(
+    r"(?:曉妤|[你妳快來，, ]|幫我|可以)*看(?:一看|看|一下|一眼|下)*(?:我的?|這個|目前的?)*(?:螢幕|畫面)"
+)
+_FOCUS_NOW = re.compile(r"(?:曉妤|[那好，, ]|現在)*(?:我(?:要|想要?|準備要?)|[你妳]?陪我)(?:開始|來)?專[心注]")
+# 人設很長時，本機的小模型幾乎不會呼叫工具，所以先用這段簡短的提示單獨問一次
 TOOL_PICKER = (
     "你負責判斷主人這句話要不要使用工具。需要時呼叫對應的工具，不需要時只回答「不用」。"
 )
@@ -140,7 +145,32 @@ def spoken_repeat(text: str) -> str:
     return "weekdays"
   if re.search(r"每[天日]|天天|每個?(?:早上|晚上|中午)", text):
     return "daily"
+  if re.search(r"每個?(?:週|周|星期|禮拜)", text):
+    return "weekly"
   return ""
+
+
+def spoken_weekdays(text: str) -> list:
+  """主人說到星期幾，1 是週一、7 是週日。"""
+  return ["一二三四五六日".find(day) + 1 or 7
+          for day in re.findall(r"(?:週|周|星期|禮拜)([一二三四五六日天])", text)]
+
+
+def wants_focus(text: str) -> bool:
+  """「我今天很專心」只是在聊天，不是要開始計時。"""
+  return not re.search(r"[很好超太真蠻滿沒不][^，。]?專[心注]", text)
+
+
+def obvious_tools(text: str) -> list:
+  """意思很明顯的要求，不用再問模型，免得它選錯或沒有動作。回傳 [(名稱, 參數), ...]。"""
+  if re.search(r"[不沒別]|但是?|可是|[嗎？?]|提醒|叫我|打開|開啟|幫我開", text):
+    return []
+  if _LOOK_NOW.match(text):
+    return [("look_at_screen", {})]
+  if _FOCUS_NOW.match(text):
+    minutes = re.search(r"(\d+) ?分", text)
+    return [("start_focus", {"minutes": int(minutes[1])} if minutes else {})]
+  return []
 
 
 SYSTEM_APPS = {
@@ -308,11 +338,18 @@ class ToolRunner:
       due = self.reminders.add(content, float(arguments.get("minutes") or 0))
       return f"提醒已設定，會在 {due:%m/%d %H:%M} 通知主人"
     repeat = str(arguments.get("repeat") or "").replace("once", "") or spoken_repeat(self.request)
-    weekday = arguments.get("weekday")
-    due = first_due(clock, repeat, int(weekday) if weekday else None)
+    weekday = int(arguments.get("weekday") or 0)
+    if self.request:  # 小模型會自己填一個主人沒說過的星期
+      days = spoken_weekdays(self.request)
+      weekday = weekday if weekday in days else days[0] if days else 0
+    due = first_due(clock, repeat, weekday or None)
+    if weekday and re.search(r"下個?(?:週|周|星期|禮拜)", self.request):
+      if due.isocalendar()[:2] == datetime.now().isocalendar()[:2]:
+        due += timedelta(days=7)
     self.reminders.add_at(content, due, repeat)
     label = f"（{REPEATS[repeat]}重複）" if repeat else ""
-    return f"提醒已設定，會在 {due:%m/%d %H:%M} 通知主人{label}"
+    day = "一二三四五六日"[due.weekday()]
+    return f"提醒已設定，{'第一次' if repeat else ''}會在 {due:%m/%d}（週{day}）{due:%H:%M} 通知主人{label}"
 
   def _list_reminders(self, arguments) -> str:
     items = self.reminders.items()

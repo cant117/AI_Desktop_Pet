@@ -31,6 +31,14 @@ def idle_seconds() -> float:
   return elapsed / 1000
 
 
+def is_fullscreen() -> bool:
+  """主人是不是正在全螢幕玩遊戲、看影片或簡報，或是電腦鎖住了。"""
+  state = ctypes.c_int()
+  if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) != 0:
+    return False
+  return state.value in (1, 2, 3, 4)
+
+
 # ----------------- 全域快捷鍵 -----------------
 def parse_hotkey(text: str):
   """把 "Ctrl+Alt+P" 轉成 (修飾鍵, 虛擬鍵碼)，不支援的組合回傳 None。"""

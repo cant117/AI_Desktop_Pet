@@ -19,7 +19,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .ambience import SOUNDS
 from .brain import Brain
+from .companion import HELP
 from .config import ASSET_DIR, HTML_PATH
 from .files import AttachmentError, load_attachment, text_attachment
 from .live2d import BUILTIN, ModelError, build_model, customize, list_characters
@@ -189,6 +191,7 @@ class PetWindow(QWidget):
     brain.replied.connect(self._on_reply)
     brain.failed.connect(self._on_failed)
     brain.notice.connect(self.say)
+    brain.help_offered.connect(self._on_help)
     brain.reminder_due.connect(self._on_reminder)
     brain.companion_changed.connect(self.companion_button.setChecked)
     brain.listening_changed.connect(self.mic_button.setChecked)
@@ -320,7 +323,8 @@ class PetWindow(QWidget):
 
   # ----------------- 泡泡 -----------------
   def say(self, text: str, error: bool = False, hold: bool = False):
-    if len(text) > BUBBLE_LIMIT:
+    important = HELP in text  # 求助專線要完整顯示，也留久一點
+    if len(text) > BUBBLE_LIMIT and not important:
       text = text[:BUBBLE_LIMIT].rstrip() + "...（雙擊我看全文）"
     if self.bubble.property("error") != error:
       self.bubble.setProperty("error", error)
@@ -340,7 +344,7 @@ class PetWindow(QWidget):
     if hold:
       self._bubble_timer.stop()
     else:
-      self._bubble_timer.start(BUBBLE_SECONDS * 1000)
+      self._bubble_timer.start(BUBBLE_SECONDS * (6 if important else 1) * 1000)
 
   def _hide_bubble(self):
     if self.brain.speech.busy:
@@ -366,6 +370,10 @@ class PetWindow(QWidget):
   def _on_failed(self, message: str):
     self._stop_pondering()
     self.say(message, error=True)
+
+  def _on_help(self, text: str):
+    self._stop_pondering()
+    self.say(text)
 
   def _stop_pondering(self):
     if self._ponder_timer.isActive():
@@ -542,12 +550,15 @@ class PetWindow(QWidget):
   def _fill_menu(self, menu: QMenu):
     menu.clear()
     menu.addAction("打開控制面板", lambda: self.panel_requested.emit(""))
+    menu.addAction("聊天視窗", lambda: self.panel_requested.emit("talk"))
     menu.addAction("API 連線設定", lambda: self.panel_requested.emit("api"))
     menu.addSeparator()
     if self.brain.focus_phase:
       menu.addAction("結束專注模式", self.brain.stop_focus)
     else:
       menu.addAction("開始專注模式", lambda: self.brain.start_focus())
+    self._fill_sounds(menu.addMenu("陪讀聲音"))
+    menu.addAction("下五子棋", lambda: self.panel_requested.emit("gomoku"))
     menu.addAction("聽今天的簡報", self.brain.brief)
     menu.addAction("隨機搭話", self.brain.idle_chat)
     menu.addAction("清空本輪對話", self.brain.clear_history)
@@ -559,6 +570,23 @@ class PetWindow(QWidget):
     label = "隱藏桌寵" if self.isVisible() else "顯示桌寵"
     menu.addAction(label, lambda: self.setVisible(not self.isVisible()))
     menu.addAction("結束", QApplication.quit)
+
+  def _fill_sounds(self, menu: QMenu):
+    ambience, settings = self.brain.ambience, self.config["ambience"]
+
+    def choose(kind):
+      if not kind:
+        ambience.stop()
+        return
+      settings["sound"] = kind
+      self.brain.save_soon()
+      ambience.play()
+
+    for kind, label in {"": "關閉", **SOUNDS}.items():
+      action = menu.addAction(label)
+      action.triggered.connect(lambda _, k=kind: choose(k))
+      action.setCheckable(True)
+      action.setChecked(kind == (settings["sound"] if ambience.playing else ""))
 
   def show_menu(self, position: QPoint):
     menu = QMenu(self)

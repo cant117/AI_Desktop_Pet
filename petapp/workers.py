@@ -16,6 +16,8 @@ from .tools import (
     capture_screen,
     get_active_window,
     image_message,
+    obvious_tools,
+    wants_focus,
     wants_look,
 )
 
@@ -55,6 +57,7 @@ class ChatWorker(QThread):
       vision_profile=None,
       remember=None,
       tool_request="",
+      name="",
   ):
     """runner 為 None 時不提供工具；remember 是寫進對話記錄的簡短版本。
 
@@ -62,6 +65,7 @@ class ChatWorker(QThread):
     """
     super().__init__()
     self._tool_request = tool_request
+    self._name = name
     self.remember = remember or prompt
     self._prompt = prompt
     self._image = image
@@ -109,9 +113,12 @@ class ChatWorker(QThread):
     # 主人沒有提到螢幕，就不讓模型自己決定去看
     tools = [
         tool for tool in self._runner.definitions()
-        if tool["name"] != "look_at_screen" or wants_look(self._tool_request)
+        if (tool["name"] != "look_at_screen" or wants_look(self._tool_request))
+        and (tool["name"] != "start_focus" or wants_focus(self._tool_request))
     ]
-    calls = self._client.pick_tools(system, self._tool_request, tools)
+    calls = obvious_tools(self._tool_request) or self._client.pick_tools(
+        system, self._tool_request, tools
+    )
     results = []
     for name, arguments in calls:
       if self._cancelled:
@@ -125,7 +132,7 @@ class ChatWorker(QThread):
       self._run_tool = lambda name, arguments: "剛才已經做過了，不用再做一次"
 
   def _on_text(self, raw):
-    text, _ = clean_reply(raw, streaming=True)
+    text, _ = clean_reply(raw, streaming=True, name=self._name)
     if text and text != self._last_partial:
       self._last_partial = text
       self.partial.emit(text)
@@ -143,7 +150,7 @@ class ChatWorker(QThread):
           run_tool=self._run_tool,
           on_text=self._on_text,
       )
-      text, mood = clean_reply(raw)
+      text, mood = clean_reply(raw, name=self._name)
       self.succeeded.emit(text or "主人，已經處理好了", mood)
     except Cancelled:
       pass

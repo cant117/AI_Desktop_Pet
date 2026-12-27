@@ -4,8 +4,10 @@ from datetime import date
 import os
 
 from .bond import new_bond
+from .companion import STAGES
 from .config import MEMORY_FILE, STATE_FILE, read_json, write_json
 from .memory import DEFAULT_MEMORY, clean_memory
+from .stories import LETTERS, clean_progress
 
 
 def _is_day(text: str) -> bool:
@@ -46,6 +48,20 @@ class StateStore:
         for turn in (pending if isinstance(pending, list) else [])
         if isinstance(turn, list) and len(turn) == 3 and all(isinstance(x, str) for x in turn)
     ]
+    if not isinstance(state.get("met"), str) or not _is_day(state["met"]):
+      # 舊版沒有記認識的日子，用第一篇日記代替
+      state["met"] = min(state["journal"], default=date.today().isoformat())
+    cares = state.get("cares")  # 放在心上的事：{事情: 已經提到哪個階段}
+    state["cares"] = {
+        note: stage
+        for note, stage in (cares if isinstance(cares, dict) else {}).items()
+        if isinstance(stage, str) and stage in STAGES
+    }
+    if not isinstance(state.get("celebrated"), str):
+      state["celebrated"] = ""  # 最近一次慶祝重要日子的日期
+    state["story"] = clean_progress(state.get("story"))
+    letters = state.get("letters")  # 已經寫過心裡話的關係階段
+    state["letters"] = [x for x in letters if x in LETTERS] if isinstance(letters, list) else []
     return state
 
   def adopt_legacy_memory(self, folder: str, path: str = MEMORY_FILE) -> None:

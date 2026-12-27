@@ -173,7 +173,7 @@ def first_due(clock: str, repeat: str = "", weekday: int = None, now: datetime =
   if repeat == "weekdays":
     while due.weekday() >= 5:
       due += timedelta(days=1)
-  elif repeat == "weekly" and weekday:
+  elif repeat in ("", "weekly") and weekday:
     if not 1 <= weekday <= 7:
       raise ValueError("星期要是 1 到 7")
     due += timedelta(days=(weekday - due.isoweekday()) % 7)

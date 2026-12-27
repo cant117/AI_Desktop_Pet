@@ -9,7 +9,7 @@ import os
 import re
 import time
 
-from PyQt6.QtCore import QEvent, QFile, QObject, Qt, QTime, QTimer, QUrl
+from PyQt6.QtCore import QEvent, QFile, QObject, Qt, QTime, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QKeySequence
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -45,7 +45,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from . import local_ai, tts
+from . import companion, local_ai, stories, tts
+from .ambience import SOUNDS
 from .brain import Brain
 from .config import (
     CUSTOM_VOICE,
@@ -59,6 +60,7 @@ from .config import (
     new_profile,
     write_json,
 )
+from .gomoku_window import GomokuWindow
 from .live2d import (
     BUILTIN,
     DEFAULT_VIEW,
@@ -83,6 +85,7 @@ from .persona import (
     from_file,
     to_file,
 )
+from .relation import RELATIONS
 from .system import autostart_enabled, set_autostart
 from .theme import MENU_STYLE, PANEL_STYLE
 from .voice import VOICES
@@ -208,12 +211,39 @@ class Page(QWidget):
 
 
 # ----------------- 聊天 -----------------
+class ChatInput(QTextEdit):
+  """按 Enter 送出，Shift+Enter 換行，內容變多時自動長高。"""
+
+  submitted = pyqtSignal()
+
+  def __init__(self):
+    super().__init__(objectName="talk", acceptRichText=False, placeholderText="輸入訊息，Enter 送出，Shift+Enter 換行")
+    self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    self.textChanged.connect(self._fit)
+    self._fit()
+
+  def _fit(self):
+    self.setFixedHeight(max(40, min(130, int(self.document().size().height()) + 16)))
+
+  def resizeEvent(self, event):
+    super().resizeEvent(event)
+    self._fit()
+
+  def keyPressEvent(self, event):
+    enter = event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+    if enter and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+      self.submitted.emit()
+    else:
+      super().keyPressEvent(event)
+
+
 class ChatPage(Page):
   title = "聊天"
 
-  def __init__(self, brain):
+  def __init__(self, brain, open_window=None):
     super().__init__(brain)
     self._pending = None
+    self._last_time = None
 
     self.scroll = QScrollArea()
     self.scroll.setWidgetResizable(True)
@@ -231,8 +261,8 @@ class ChatPage(Page):
     self.body.addWidget(self.scroll, 1)
 
     row = QHBoxLayout()
-    self.input = QLineEdit(placeholderText="輸入訊息，按 Enter 送出")
-    self.input.returnPressed.connect(self._send)
+    self.input = ChatInput()
+    self.input.submitted.connect(self._send)
     send = QPushButton("送出", objectName="primary")
     send.clicked.connect(self._send)
     clear = QPushButton("清空對話")
@@ -240,6 +270,12 @@ class ChatPage(Page):
     row.addWidget(self.input, 1)
     row.addWidget(send)
     row.addWidget(clear)
+    if open_window:
+      pop = QPushButton("獨立視窗")
+      pop.clicked.connect(open_window)
+      row.addWidget(pop)
+    for i in range(1, row.count()):
+      row.setAlignment(row.itemAt(i).widget(), Qt.AlignmentFlag.AlignBottom)
     self.body.addLayout(row)
 
     brain.user_said.connect(lambda text: self._add("mine", text))
@@ -249,6 +285,7 @@ class ChatPage(Page):
     brain.failed.connect(lambda text: self._finish("problem", text))
     brain.reminder_due.connect(lambda text: self._add("theirs", f"⏰ 提醒：{text}"))
     brain.focus_alert.connect(lambda text: self._add("theirs", text))
+    brain.help_offered.connect(lambda text: self._finish("theirs", text))
     brain.character_changed.connect(self._on_character)
 
   def refresh(self):
@@ -262,12 +299,22 @@ class ChatPage(Page):
       self.rows.insertWidget(self.rows.count() - 1, label, 0, Qt.AlignmentFlag.AlignHCenter)
 
   def _send(self):
-    text = self.input.text()
+    text = self.input.toPlainText()
     self.input.clear()
     self.brain.send(text)
 
+  def _mark_time(self):
+    """隔一段時間才說話時，在中間標上時間。"""
+    now = datetime.now()
+    if not self._last_time or (now - self._last_time).total_seconds() > 600:
+      label = hint(f"{now:%H:%M}")
+      label.setWordWrap(False)
+      self.rows.insertWidget(self.rows.count() - 1, label, 0, Qt.AlignmentFlag.AlignHCenter)
+    self._last_time = now
+
   def _add(self, kind, text) -> QLabel:
     self.empty.hide()
+    self._mark_time()
     label = QLabel(text, objectName=kind)
     label.setTextFormat(Qt.TextFormat.PlainText)
     label.setWordWrap(True)
@@ -288,8 +335,16 @@ class ChatPage(Page):
     """自動換行的標籤預設會縮得很窄，依內容給它合適的寬度。"""
     label.ensurePolished()
     metrics = label.fontMetrics()
-    natural = max(metrics.horizontalAdvance(x) for x in label.text().split("\n")) + 30
-    label.setFixedWidth(min(natural, 430))
+    natural = max(metrics.horizontalAdvance(x) for x in label.text().split("\n")) + 38
+    width = min(natural, max(260, int(self.scroll.viewport().width() * 0.76)))
+    label.setFixedSize(width, label.heightForWidth(width))  # 高度也要算，否則長訊息會少一行
+
+  def resizeEvent(self, event):
+    super().resizeEvent(event)
+    for i in range(self.rows.count()):
+      label = self.rows.itemAt(i).widget()
+      if label and label.objectName() in ("mine", "theirs", "problem"):
+        self._fit(label)
 
   def _on_thinking(self, text):
     self._discard_pending()
@@ -317,11 +372,44 @@ class ChatPage(Page):
   def _clear(self):
     if self.brain.is_thinking:
       return
-    self._pending = None
+    self._pending = self._last_time = None
     while self.rows.count() > 2:
       self.rows.takeAt(1).widget().deleteLater()
     self.empty.show()
     self.brain.clear_history()
+
+
+class ChatWindow(QWidget):
+  """可以放大、放在旁邊慢慢聊的視窗，內容和聊天頁一樣。"""
+
+  def __init__(self, brain: Brain):
+    super().__init__(objectName="panel")
+    self.brain = brain
+    self.setStyleSheet(PANEL_STYLE)
+    self.resize(480, 700)
+    self.setMinimumSize(380, 420)
+    self.page = ChatPage(brain)
+    self.heading = self.page.body.itemAt(0).widget()
+    layout = QVBoxLayout(self)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.addWidget(self.page)
+    brain.character_changed.connect(self._rename)
+    brain.bond_changed.connect(self._rename)
+
+  def _rename(self):
+    name = self.brain.character_name
+    self.setWindowTitle(f"和{name}聊天")
+    level = f"　{self.brain.bond.level[1]}" if self.brain.config["bond_enabled"] else ""
+    self.heading.setText(name + level)
+
+  def open(self):
+    self._rename()
+    if self.isMinimized():
+      self.showNormal()
+    self.show()
+    self.raise_()
+    self.activateWindow()
+    self.page.refresh()
 
 
 # ----------------- API 連線 -----------------
@@ -874,6 +962,20 @@ class PersonaPage(Page):
     self.length = hint("")
     self.body.addWidget(self.length)
 
+    self.body.addWidget(section("你和他的關係"))
+    self.body.addWidget(hint("選一種關係會帶入寫好的內容，可以直接用，也可以改成你要的樣子。"))
+    self.kind = QComboBox()
+    for key, (label, _) in RELATIONS.items():
+      self.kind.addItem(label, key)
+    self.kind.currentIndexChanged.connect(self._pick_relation)
+    self.body.addWidget(self.kind)
+    self.relation_text = self._box("留空就照人設寫的相處", 130, self._relation_edited)
+    self.relation_note = hint("")
+    self.body.addWidget(self.relation_note)
+    restore = QPushButton("還原成範本")
+    restore.clicked.connect(lambda: self.relation_text.setPlainText(RELATIONS[self.kind.currentData()][1]))
+    self.body.addLayout(button_row(restore))
+
     self.body.addWidget(section("不同關係階段的態度"))
     self.body.addWidget(hint("好感度到了哪個階段，就用那一段的態度說話。留空會用通用的。"))
     self.stage = QComboBox()
@@ -910,12 +1012,46 @@ class PersonaPage(Page):
     )
     brain.character_changed.connect(self.refresh)
 
-  def _box(self, example, height):
+  def _box(self, example, height, changed=None):
     box = QTextEdit(acceptRichText=False, placeholderText=example)
     box.setFixedHeight(height)
-    box.textChanged.connect(self._changed)
+    box.textChanged.connect(changed or self._changed)
     self.body.addWidget(box)
     return box
+
+  def _show_relation(self):
+    loading, self._loading = self._loading, True
+    folder = self.brain.folder
+    relation, can_love = self.config.relation(folder), self.config.can_choose(folder, "lover")
+    self.kind.model().item(self.kind.findData("lover")).setEnabled(can_love)
+    self.kind.setCurrentIndex(self.kind.findData(relation["kind"]))
+    self._fill(self.relation_text, relation["text"] or RELATIONS[relation["kind"]][1])
+    note = ""
+    if relation["kind"] == "lover" and not can_love:
+      note = "這個角色的基本資料沒有寫明滿 18 歲，「戀人」暫時不會生效。"
+    elif folder == BUILTIN:
+      note = f"{DEFAULT_CARD['name']}是未成年角色，只有家人和朋友的相處。想要戀人關係，請匯入或建立自己的成年角色。"
+    elif not can_love:
+      note = "「戀人」只能給成年角色：在上面的「基本資料」寫明年齡（滿 18 歲），就可以選。"
+    self.relation_note.setText(note)
+    self.relation_note.setVisible(bool(note))
+    self._loading = loading
+
+  def _pick_relation(self):
+    if self._loading:
+      return
+    kind = self.kind.currentData()
+    self.config.set_relation(self.brain.folder, kind, "")
+    self.brain.save_soon()
+    self._show_relation()
+    self._show_length()
+
+  def _relation_edited(self):
+    if self._loading:
+      return
+    self.config.set_relation(self.brain.folder, self.kind.currentData(), self.relation_text.toPlainText())
+    self.brain.save_soon()
+    self._show_length()
 
   def refresh(self):
     self._loading = True
@@ -932,6 +1068,7 @@ class PersonaPage(Page):
     for key, box in self.fields.items():
       self._fill(box, card[key])
     self._show_parts()
+    self._show_relation()
     self._loading = False
 
   @staticmethod
@@ -967,6 +1104,7 @@ class PersonaPage(Page):
     self.config.set_card(self.brain.folder, self._card)
     self.brain.save_soon()
     self._show_length()
+    self._show_relation()  # 年齡改了，能選的關係也會變
 
   def _replace(self, card, done):
     self._card = card
@@ -1732,7 +1870,14 @@ class ActivityPage(Page):
 
     self.body.addWidget(section("主動搭話"))
     self.body.addWidget(
-        self.checkbox("太久沒理他時主動找我聊天", idle["enabled"], self.bind("idle_chat", "enabled", restart))
+        self.checkbox("主動找我聊天", idle["enabled"], self.bind("idle_chat", "enabled", restart))
+    )
+    self.body.addWidget(
+        self.checkbox(
+            "全螢幕玩遊戲、看影片時不打擾",
+            idle["quiet_fullscreen"],
+            self.bind("idle_chat", "quiet_fullscreen"),
+        )
     )
     self.body.addWidget(
         self.checkbox("搭話時可以偷看我的螢幕", idle["allow_screen"], self.bind("idle_chat", "allow_screen"))
@@ -1741,6 +1886,17 @@ class ActivityPage(Page):
     form.addRow(
         "間隔", self.spin(idle["minutes"], 1, 600, " 分鐘", self.bind("idle_chat", "minutes", restart))
     )
+    self.body.addWidget(hint("時間到了會等你停下手邊的動作才開口。他會先關心你提過的事，再分享自己的生活。"))
+
+    self.body.addWidget(section("重要的日子"))
+    form = self.form()
+    self.birthday = QLineEdit(self.config["birthday"], placeholderText="例如：3月15日")
+    self.birthday.editingFinished.connect(self._save_birthday)
+    form.addRow("你的生日", self.birthday)
+    self.birthday_note = QLabel()
+    self.birthday_note.setWordWrap(True)
+    form.addRow("", self.birthday_note)
+    self.body.addWidget(hint("生日、認識的紀念日、過年過節，他都會記得。沒填的話，會從你跟他說過的話裡找。"))
 
     self.body.addWidget(section("陪玩模式"))
     self.companion = QCheckBox("看著我的螢幕即興點評")
@@ -1801,6 +1957,23 @@ class ActivityPage(Page):
     self.body.addWidget(hint("城市名稱只會傳給天氣服務 Open-Meteo。每天的簡報會使用一次 AI 請求。"))
     self.body.addStretch()
 
+  def refresh(self):
+    self._show_birthday()
+
+  def _save_birthday(self):
+    self.bind("", "birthday")(self.birthday.text().strip())
+    self._show_birthday()
+
+  def _show_birthday(self):
+    text = self.birthday.text().strip()
+    found = companion.parse_birthday(text) or companion.find_birthday(self.brain.memory["profile"])
+    if text and not companion.parse_birthday(text):
+      set_status(self.birthday_note, "看不懂這個日期，請寫成「3月15日」", "bad")
+    elif found:
+      set_status(self.birthday_note, f"記住了，{found[0]} 月 {found[1]} 日", "good")
+    else:
+      set_status(self.birthday_note, "還不知道你的生日", "busy")
+
   def _check_weather(self):
     city = self.city.text().strip()
     if not city or self._weather_task:
@@ -1840,6 +2013,26 @@ class FocusPage(Page):
     self.clock = QLabel()
     self.body.addLayout(button_row(self.toggle, self.clock))
     brain.focus_changed.connect(self._on_focus)
+
+    self.body.addWidget(section("陪讀聲音"))
+    ambience = self.config["ambience"]
+    form = self.form()
+    self.sound = QComboBox()
+    for key, label in SOUNDS.items():
+      self.sound.addItem(label, key)
+    self.sound.setCurrentIndex(max(0, self.sound.findData(ambience["sound"])))
+    self.sound.currentIndexChanged.connect(self._pick_sound)
+    form.addRow("聲音", self.sound)
+    form.addRow(
+        "音量", self.slider(ambience["volume"], 5, 100, "%", self.bind("ambience", "volume", brain.ambience.set_volume))
+    )
+    self.play = QPushButton("播放")
+    self.play.clicked.connect(self._toggle_sound)
+    self.body.addLayout(button_row(self.play))
+    self.body.addWidget(
+        self.checkbox("專注時自動播放，結束就停", ambience["with_focus"], self.bind("ambience", "with_focus"))
+    )
+    brain.ambience.changed.connect(self._show_sound)
 
     self.body.addWidget(section("提醒事項"))
     self.list = QListWidget(objectName="list")
@@ -1885,6 +2078,18 @@ class FocusPage(Page):
       self.brain.stop_focus()
     else:
       self.brain.start_focus()
+
+  def _pick_sound(self):
+    self.bind("ambience", "sound")(self.sound.currentData())
+    if self.brain.ambience.playing:
+      self.brain.ambience.play()
+
+  def _toggle_sound(self):
+    ambience = self.brain.ambience
+    ambience.stop() if ambience.playing else ambience.play()
+
+  def _show_sound(self):
+    self.play.setText("停止" if self.brain.ambience.playing else "播放")
 
   def _on_focus(self, phase, seconds):
     self.toggle.setText("結束專注" if phase else "開始專注")
@@ -1960,6 +2165,8 @@ class MemoryPage(Page):
       text.setFixedWidth(110)
       row.addWidget(text)
       form.addRow(label, row)
+    self.story = hint("")
+    self.body.addWidget(self.story)
     restart = QPushButton("重新認識")
     restart.clicked.connect(self._reset_bond)
     self.body.addLayout(button_row(restart))
@@ -2010,7 +2217,16 @@ class MemoryPage(Page):
     self.refresh()
 
   def refresh(self):
-    self.owner.setText(f"這是「{self.brain.character_name}」和你的關係與記憶，每個角色各自獨立。")
+    met = date.fromisoformat(self.brain.state["met"])
+    days = (date.today() - met).days
+    self.owner.setText(
+        f"這是「{self.brain.character_name}」和你的關係與記憶，每個角色各自獨立。"
+        f"你們從 {met:%Y/%m/%d} 認識到現在{f'，{days} 天了' if days > 0 else ''}。"
+    )
+    self.story.setText(
+        stories.progress_text(self.brain.state["story"]) + "。每天會發生一件小事，可以問他今天過得怎麼樣。"
+        "關係變近會有新的故事，也會在日記裡寫下心裡話。沒空來的日子不會扣好感。"
+    )
     self._show_bond()
     if self._timer.isActive() or self._read() == self.brain.memory:
       return  # 正在編輯，或內容相同時不要移動游標
@@ -2470,8 +2686,10 @@ class ControlPanel(QWidget):
     self.setMinimumSize(760, 520)
 
     self.memory_page = MemoryPage(brain)
+    self.chat_window = ChatWindow(brain)
+    self.game = None
     self.pages = {
-        "chat": ChatPage(brain),
+        "chat": ChatPage(brain, self.chat_window.open),
         "api": ApiPage(brain),
         "persona": PersonaPage(brain),
         "character": CharacterPage(brain),
@@ -2515,6 +2733,15 @@ class ControlPanel(QWidget):
     list(self.pages.values())[row].refresh()
 
   def open(self, page: str = ""):
+    if page == "talk":
+      self.chat_window.open()
+      return
+    if page == "gomoku":
+      self.game = self.game or GomokuWindow(self.brain)
+      self.game.showNormal()
+      self.game.raise_()
+      self.game.activateWindow()
+      return
     if page:
       self.nav.setCurrentRow(list(self.pages).index(page))
     if self.isMinimized():

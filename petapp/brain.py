@@ -11,8 +11,9 @@ import time
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from .bond import Bond, new_bond
-from . import local_ai
-from .config import CUSTOM_VOICE, DEFAULTS, TUNING, Config, new_id, new_profile
+from . import companion, local_ai, stories
+from .ambience import Ambience
+from .config import BUILTIN_CHARACTER, CUSTOM_VOICE, DEFAULTS, TUNING, Config, new_id, new_profile
 from . import diary
 from .diary import logical_day as _logical_day
 from .files import Attachment
@@ -20,9 +21,9 @@ from .live2d import list_characters
 from .llm import LLMClient, is_ollama, runs_locally
 from .local_ai import is_builtin
 from .memory import ReminderStore, check_changes, memory_prompt, merge_memory
-from .persona import CHAT_NOTE, CHAT_RULE, doing
+from .persona import CHAT_NOTE, CHAT_RULE, DEFAULT_CARD, asks_doing, doing
 from .state import StateStore
-from .system import idle_seconds
+from .system import idle_seconds, is_fullscreen
 from .text import for_history, with_mood
 from .tools import TOOL_NOTE, TOOL_RULE, ToolRunner, may_need_tool, wants_action
 from .voice import ListenWorker, SpeechPlayer
@@ -40,6 +41,7 @@ from .workers import (
 # 寫日記的時機：(至少幾輪對話, 安靜幾秒)。等對話停下來才寫，不會拖慢下一句回覆
 DIARY_MOMENTS = ((10, 0), (4, 20), (1, 120))
 DIARY_RETRY_SECONDS = 300
+PAUSE_SECONDS = 8  # 鍵盤和滑鼠停這麼久，才算主人停下來了
 FILE_REPLY_TOKENS = 1200  # 摘要或翻譯檔案需要比閒聊更長的回覆
 
 # 動作 -> (提示詞, 泡泡提示, 立即表情)
@@ -71,13 +73,13 @@ TOUCH_LINES = {
     "shy": ["唔...突然摸過來幹嘛啦", "再、再摸一下也不是不行...", "頭髮要亂掉了啦"],
     "shock": ["呀！嚇我一跳", "戳、戳什麼戳", "有事嗎？雙擊我可以打開控制面板"],
 }
-SULK_LINES = ["哼，終於想起我了？", "...不想理你", "先哄我再說"]
+SULK_LINES = ["哼，剛剛的事我還記得", "...還在鬧脾氣", "先哄我再說"]
 WELCOME_LINES = {
     0: ["你回來了", "啊，有人回來了"],
     20: ["歡迎回來！", "你回來啦，休息得還好嗎？"],
-    45: ["你回來啦，等你好久了", "歡迎回來，剛剛有點無聊呢"],
-    70: ["終於回來了！剛剛好想你", "你不在的時候好安靜喔..."],
-    90: ["歡迎回來，沒有你在好寂寞", "太好了，你回來了！不要再離開那麼久"],
+    45: ["你回來啦！", "歡迎回來，要不要先喝口水？"],
+    70: ["你回來啦！看到你真好", "歡迎回來，今天也辛苦了"],
+    90: ["歡迎回來！我把位子顧得好好的", "你回來啦，跟我說說剛剛做了什麼吧"],
 }
 BEDTIME_LINES = [
     "已經很晚了，早點休息吧",
@@ -109,8 +111,8 @@ def _idle_events(can_look: bool) -> list:
     period = "晚間放鬆/加班時段"
   events = [
       (
-          f"（系統事件：現在是 {now:%H:%M}（{period}）。主人很久沒理你了，請吐槽主人在摸魚或把你忘了，兩句以內。）",
-          "（瞪了你一眼...）",
+          f"（系統事件：現在是 {now:%H:%M}（{period}），主人剛好停下來。跟他分享你現在腦中想到的一件小事，兩句以內。）",
+          "（輕輕晃了晃...）",
       ),
       (
           "（系統事件：氣氛有些沉悶。請你主動講一個簡短的冷笑話或冷知識來解悶，兩句以內。）",
@@ -140,6 +142,7 @@ class Brain(QObject):
   replied = pyqtSignal(str, str)  # 文字, 情緒
   failed = pyqtSignal(str)
   notice = pyqtSignal(str)
+  help_offered = pyqtSignal(str)  # AI 沒有回答時，單獨顯示求助專線
   reminder_due = pyqtSignal(str)
   companion_changed = pyqtSignal(bool)
   listening_changed = pyqtSignal(bool)
@@ -168,6 +171,13 @@ class Brain(QObject):
     self.reminders = reminders or ReminderStore()
     self.states = states or StateStore()
     self.idle_seconds = idle_seconds
+    self.is_fullscreen = is_fullscreen
+    self._idle_due = False  # 該搭話了，等主人停下來再開口
+    self._last_topic = ""
+    self._serious = 0  # 主人說過想傷害自己之後，還要認真聽幾句
+    self._away_since = None
+    self._absent_days = 0
+    self._counting = False
     self._histories = {}
     self._last_turn = self._diary_retry = 0.0
     self._alive = set()
@@ -181,6 +191,7 @@ class Brain(QObject):
     self._focus_end = None
     self._focus_round = 0
     self._focus_minutes = 0
+    self._focus_sound = False
 
     self.sleeping = False
     self._bedtime_done = None
@@ -191,9 +202,13 @@ class Brain(QObject):
     if self.folder not in characters:
       self.folder = config["appearance"]["model"] = next(iter(characters))
     self._load_state()
-    self.bond.settle()
+    self._absent_days = self.bond.settle()
 
     self.speech = SpeechPlayer()
+    self.ambience = Ambience(config["ambience"])
+    self.ambience.failed.connect(self.failed)
+    self.speech.started_speaking.connect(lambda _: self.ambience.duck(True))
+    self.speech.finished_speaking.connect(lambda: self.ambience.duck(False))
     self._line = None  # 正在邊寫邊念的回覆
     self._voice_problem = ""
     self.speech.failed.connect(lambda message: print(f"[語音] {message}"))
@@ -239,6 +254,7 @@ class Brain(QObject):
 
   def restart_idle_timer(self) -> None:
     idle = self.config["idle_chat"]
+    self._idle_due = False
     self._idle_timer.stop()
     if idle["enabled"]:
       self._idle_timer.start(max(1, idle["minutes"]) * 60 * 1000)
@@ -248,6 +264,18 @@ class Brain(QObject):
     self.state = self.states.get(self.folder)
     self.bond = Bond(self.state["bond"])
     self.history = self._histories.setdefault(self.folder, [])
+    self._live()
+
+  @property
+  def _is_default_card(self) -> bool:
+    """內建角色還是曉妤本人。人設改成別人時，不用曉妤的專屬故事。"""
+    return self.folder == BUILTIN_CHARACTER and self.config.card(self.folder)["name"] == DEFAULT_CARD["name"]
+
+  def _live(self) -> None:
+    """過新的一天：角色的生活往前走，也看看有哪些事要記掛。"""
+    today = _logical_day(datetime.now())
+    stories.advance(self.state["story"], today, self.bond.affinity, self._is_default_card)
+    companion.track(self.state["cares"], self.memory["notes"], today)
 
   @property
   def memory(self) -> dict:
@@ -269,12 +297,13 @@ class Brain(QObject):
       self._chat.cancel()
       self._chat = None
     self._line = None
+    self._serious = 0
     self.speech.stop_speaking()
     if self.companion_on:
       self._stop_companion()
     self.folder = self.config["appearance"]["model"] = folder
     self._load_state()
-    self.bond.settle()
+    self._absent_days = self.bond.settle()
     self.save_soon()
     self.character_changed.emit()
     self.memory_changed.emit()
@@ -297,12 +326,26 @@ class Brain(QObject):
     self.bond_changed.emit()
     if level:
       # 等目前這句話說完再提示，才不會把回覆蓋掉
-      QTimer.singleShot(6000, lambda: self.notice.emit(f"你們的關係變成「{level}」了！"))
+      secret = self._write_letter(level)
+      text = f"你們的關係變成「{level}」了！" + ("他在日記裡偷偷寫了一段心裡話。" if secret else "")
+      QTimer.singleShot(6000, lambda: self.notice.emit(text))
+
+  def _write_letter(self, level: str) -> bool:
+    """關係第一次變近時，把心裡話寫進日記。"""
+    text = stories.letter(level, self._is_default_card)
+    if not text or level in self.state["letters"] or not self.config["diary_enabled"]:
+      return False
+    now = datetime.now()
+    self.state["letters"].append(level)
+    diary.add_entry(self.journal, _logical_day(now).isoformat(), f"{now:%H:%M}", f"（心裡話）{text}")
+    self.diary_changed.emit()
+    return True
 
   def reset_bond(self) -> None:
     self.state["bond"] = new_bond()
     self.bond = Bond(self.state["bond"])
     self.bond.settle()
+    self.state["met"] = _logical_day(datetime.now()).isoformat()  # 重新認識，就從今天算起
     self.save_soon()
     self.bond_changed.emit()
 
@@ -337,13 +380,30 @@ class Brain(QObject):
       self.user_said.emit(text)
       self.restart_idle_timer()
       self._react("chat")
+      if companion.in_crisis(text):
+        self._serious = 4
+        self._ask(text + companion.SERIOUS, companion.HELP, tools=False, remember=text, help_text=companion.HELP)
+        return
+      if self._serious and not wants_action(text):
+        self._serious -= 1
+        self._ask(text + companion.STILL_SERIOUS, "", tools=False, remember=text)
+        return
       profile = self.config.chat_profile()
-      note = TOOL_NOTE if wants_action(text) and not is_ollama(profile) else ""
-      found = diary.recall(self.journal, text, _logical_day(datetime.now()))
-      now = f"（你剛才正在{doing(datetime.now())}）\n"
-      if not note and runs_locally(profile):
+      note = TOOL_NOTE if wants_action(text) and not runs_locally(profile) else ""
+      today = _logical_day(datetime.now())
+      found = diary.recall(self.journal, text, today)
+      facts = [str(fact) for group in self.memory.values() if isinstance(group, list) for fact in group]
+      talked = "".join(str(message["content"]) for message in self.history)
+      unsure = diary.unsure(text, found, facts, talked, today)
+      # 最小的模型每句話都會提到剛才在做的事，所以主人問起時才告訴它
+      now = "" if runs_locally(profile) and not asks_doing(text) else f"（你剛才正在{doing(datetime.now())}）\n"
+      self._live()
+      life = stories.about_life(self.state["story"], text)
+      if life:
+        now += f"（你自己最近的生活，用自己的話講，只到這裡，後面還沒發生，不要自己加：{life}）\n"
+      if not wants_action(text) and runs_locally(profile):
         note = CHAT_NOTE  # 要他做事時不加，否則小模型會只顧著聊天、忘記呼叫工具
-      self._ask(now + found + text + note, "", remember=text)
+      self._ask(now + found + text + unsure + note, "", remember=text)
 
   def send_file(self, attachment: Attachment, request: str) -> None:
     vision = self.config.vision_profile()
@@ -401,14 +461,77 @@ class Brain(QObject):
   def idle_chat(self) -> None:
     if self.is_thinking or self.speech.busy or self._companion:
       return
-    can_look = bool(
-        self.config["idle_chat"]["allow_screen"] and self.config.vision_profile()
-    )
+    self._live()
+    self.restart_idle_timer()
+    self._tell(*self._topic())
+
+  def _tell(self, prompt: str, hint: str, done=None) -> None:
+    self._ask(prompt, hint, done=done)
+
+  def _topic(self) -> tuple:
+    """挑一個話題：先說和主人有關的，再說自己的事。回傳 (提示詞, 泡泡提示, 說完要做的事)。"""
+    if self._serious:
+      return "（系統事件：主人剛才心情很難受。溫柔地問他現在好一點了嗎，不開玩笑，1～2 句。）", "", lambda: setattr(self, "_serious", 0)
+    today = _logical_day(datetime.now())
+    cares, story = self._due_cares(), self.state["story"]
+    if cares:
+      note, stage = cares[0]
+      return (
+          f"（系統事件：{companion.care_text(note, stage)}。像真的放在心上一樣自然地說，2 句以內，不要編造細節。）",
+          "",
+          lambda: self._cared([(note, stage)]),
+      )
+    if self._special_days():
+      return self._special_topic()
+    if story["id"] and story["told"] != today.isoformat():
+      return (
+          f"（系統事件：想跟主人分享你自己的生活。{stories.episode(story)}用你的口吻說今天的事，2 句以內。）",
+          "",
+          lambda: story.update(told=today.isoformat()),
+      )
+    can_look = bool(self.config["idle_chat"]["allow_screen"] and self.config.vision_profile())
     events = _idle_events(can_look)
     memory = self._old_memory()
     if memory:
       events.append(memory)
-    self._ask(*random.choice(events))
+    # 用開頭的提示分辨話題，連續兩次不說同一種
+    choice = random.choice([event for event in events if event[1] != self._last_topic])
+    self._last_topic = choice[1]
+    return (*choice, None)
+
+  # ----------------- 記掛的事與重要的日子 -----------------
+  def _due_cares(self) -> list:
+    return companion.due_cares(self.state["cares"], _logical_day(datetime.now()))
+
+  def _cared(self, cares: list) -> None:
+    self.state["cares"].update(cares)
+
+  def _birthday(self):
+    return companion.parse_birthday(self.config["birthday"]) or companion.find_birthday(self.memory["profile"])
+
+  def _special_days(self) -> list:
+    """今天還沒慶祝過的重要日子。"""
+    today = _logical_day(datetime.now())
+    if self.state["celebrated"] == today.isoformat():
+      return []
+    return companion.special_days(
+        today,
+        date.fromisoformat(self.state["met"]),
+        self._birthday(),
+        companion.own_birthday(self.config.card(self.folder)["profile"]),
+        self.memory["profile"] + self.memory["notes"],
+    )
+
+  def _celebrated(self) -> None:
+    self.state["celebrated"] = _logical_day(datetime.now()).isoformat()
+
+  def _special_topic(self) -> tuple:
+    days = "；".join(self._special_days())
+    return (
+        f"（系統事件：{days}。請依照你的人設開心地跟主人說，3 句以內，不要編造沒有列出的內容。[開心]）",
+        "",
+        self._celebrated,
+    )
 
   def _old_memory(self):
     """隨機翻到以前的一段日記，拿來當閒聊的話題。"""
@@ -425,13 +548,21 @@ class Brain(QObject):
     )
 
   def _on_idle(self) -> None:
-    # 沒設定 AI、專注中或主人不在時，不要主動打擾
-    if self.config.can_chat() and not self.focus_phase and not self.sleeping:
-      self.idle_chat()
+    self._idle_due = True  # 不馬上打斷，等 check_presence 看到主人停下來
 
-  def _ask(self, prompt: str, hint: str, tools: bool = True, max_tokens=None, **extra) -> None:
+  def _is_quiet(self) -> bool:
+    """主人在全螢幕玩遊戲或看影片，先別出聲。"""
+    return self.config["idle_chat"]["quiet_fullscreen"] and self.is_fullscreen()
+
+  def _ask(
+      self, prompt: str, hint: str, tools: bool = True, max_tokens=None, done=None, help_text="", **extra
+  ) -> None:
+    """done：說完之後要做的事。help_text：不管 AI 有沒有回答都要讓主人看到的內容。"""
     profile = self.config.chat_profile()
     if not profile:
+      if help_text:
+        self.help_offered.emit(help_text)
+        return
       self.failed.emit("還沒有設定 AI 服務，請到控制面板的「API 連線」新增")
       self.setup_needed.emit()
       return
@@ -444,12 +575,12 @@ class Brain(QObject):
     if runs_locally(profile):
       extra.setdefault("remember", prompt)
       prompt = f"（現在是 {now_text()}）\n{prompt}"
-      if is_builtin(profile) and not local_ai.server.running:
+      if is_builtin(profile) and not local_ai.server.running and not help_text:
         hint = "（剛睡醒，等我一下下...）"
     self.thinking.emit(hint)
     runner = self._tool_runner(extra.get("remember") or "") if tools else None
     request = extra.get("remember") or prompt
-    if tools and is_ollama(profile) and may_need_tool(request):
+    if tools and runs_locally(profile) and may_need_tool(request):
       extra["tool_request"] = request
     worker = ChatWorker(
         profile,
@@ -459,8 +590,10 @@ class Brain(QObject):
         runner,
         max_tokens or self.config["reply_tokens"],
         self.config["temperature"],
+        name=self.config.card(self.folder)["name"],
         **extra,
     )
+    worker.done, worker.help_text = done, help_text
     self._chat = worker
     worker.partial.connect(bind(self._on_partial, worker))
     worker.succeeded.connect(bind(self._on_reply, worker))
@@ -544,7 +677,12 @@ class Brain(QObject):
       return
     self._chat = None
     self._remember(worker.remember, text, mood)
-    self.replied.emit(text, mood)
+    if worker.done:
+      worker.done()
+      self.save_soon()
+    if worker.help_text:
+      mood = "sad"  # 擔心的樣子，不能用開心或生氣的動作
+    self.replied.emit("\n\n".join(filter(None, (text, worker.help_text))), mood)
     self._narrate(text, final=True)
 
   def _narrate(self, text: str, final: bool = False) -> None:
@@ -564,7 +702,11 @@ class Brain(QObject):
       if self._line:
         self._line.end()  # 已經寫好的句子念完就停
         self._line = None
-      self.failed.emit(message)
+      if worker.help_text:
+        print(f"[求助提醒] {message}")
+        self.help_offered.emit(worker.help_text)
+      else:
+        self.failed.emit(message)
 
   def speak(self, text: str) -> None:
     voice = self.config.voice(self.folder)
@@ -669,6 +811,7 @@ class Brain(QObject):
     text, add, remove = check_changes(turns, date.fromisoformat(day), text, add, remove)
     diary.add_entry(state["journal"], day, turns[-1][0][11:16], text)
     state["memory"] = merge_memory(state["memory"], add, remove)
+    companion.track(state["cares"], state["memory"]["notes"], _logical_day(datetime.now()))
     self.save_soon()
     if state is self.state:  # 寫完時可能已經換成別的角色
       self.memory_changed.emit()
@@ -691,6 +834,7 @@ class Brain(QObject):
 
   def set_memory(self, memory: dict) -> None:
     self.state["memory"] = memory
+    companion.track(self.state["cares"], memory["notes"], _logical_day(datetime.now()))
     self.save_soon()
     self.memory_changed.emit()
 
@@ -699,6 +843,16 @@ class Brain(QObject):
     self.state["pending"].clear()
     self.history.clear()
     self.set_memory({field: [] for field in self.memory})
+
+  def game_over(self, result: str) -> None:
+    """五子棋下完了。result 是發生的事，例如「主人贏了」。"""
+    self._react("play")
+    if self.config.can_chat() and not self.is_thinking:
+      self._ask(
+          f"（系統事件：你和主人剛下完一盤五子棋，{result}。請依照你的人設說說感想，2句以內。）",
+          "",
+          tools=False,
+      )
 
   def clear_history(self) -> None:
     self.history.clear()
@@ -782,6 +936,9 @@ class Brain(QObject):
   def start_focus(self, minutes: int = 0) -> None:
     if self.companion_on:
       self._stop_companion()
+    if self.config["ambience"]["with_focus"] and not self.ambience.playing:
+      self.ambience.play()
+      self._focus_sound = True
     self._focus_minutes = minutes or self.config["focus"]["work"]
     self._focus_round = 1
     self._enter_phase("work", self._focus_minutes)
@@ -800,6 +957,9 @@ class Brain(QObject):
       self._focus_timer.start()
     else:
       self._focus_timer.stop()
+      if self._focus_sound:  # 只停掉專注時自動放的
+        self._focus_sound = False
+        self.ambience.stop()
     self.focus_changed.emit(phase, round(minutes * 60))
 
   def _tick_focus(self) -> None:
@@ -829,20 +989,36 @@ class Brain(QObject):
     presence, idle = self.config["presence"], self.idle_seconds()
     away = presence["enabled"] and idle >= presence["away_minutes"] * 60
     if away and not self.sleeping and not self.is_thinking:
+      self._away_since = datetime.now()
       self._set_sleeping(True)
     elif self.sleeping and (idle < 10 or not presence["enabled"]):
       self._set_sleeping(False)
-      if not self.focus_phase:
+      if self._away_since:
+        self._absent_days = max(self._absent_days, (datetime.now() - self._away_since).days)
+      self.restart_idle_timer()  # 剛打過招呼，不用馬上再搭話
+      self._live()
+      if not self.focus_phase and not self._is_quiet():
         self._react("greet")
         self.mood_requested.emit("angry" if self._is_sulking() else "happy")
         self._announce(self._welcome_line())
       return
     busy = self.is_thinking or self.speech.busy or self.focus_phase or self.companion_on
-    if self.sleeping or idle >= 60 or busy:
+    if self.sleeping or busy or self._is_quiet():
       return
     now = datetime.now()
-    if self._should_brief(now):
+    self._new_year(now)
+    if idle >= 120:
+      return
+    if idle < PAUSE_SECONDS and self._idle_due:
+      return  # 主人正在打字或移動滑鼠，等他停一下
+    if self._idle_due and self.config.can_chat():
+      self.idle_chat()
+    elif idle >= 60:
+      return
+    elif self._should_brief(now):
       self.brief()
+    elif not self._serious and self._special_days():
+      self._celebrate()
     elif (
         presence["bedtime_enabled"]
         and self._bedtime_done != _logical_day(now)
@@ -850,6 +1026,42 @@ class Brain(QObject):
     ):
       self._bedtime_done = _logical_day(now)
       self._announce(self._quick_line("bedtime", BEDTIME_LINES))
+
+  def _celebrate(self) -> None:
+    self.mood_requested.emit("happy")
+    if self.config.can_chat():
+      self._tell(*self._special_topic())
+    else:  # 沒有設定 AI 也不會漏掉
+      first = self._special_days()[0]
+      self._celebrated()
+      self.save_soon()
+      if "主人的生日" in first:
+        self._announce("生日快樂！希望你今天特別開心")
+      elif first.startswith("你和主人認識"):
+        self._announce(first.replace("你和主人", "我們", 1) + "，謝謝你一直都在")
+      elif first.startswith("今天是你自己"):
+        self._announce("今天是我的生日喔！")
+      else:
+        name = companion.festival(_logical_day(datetime.now()))
+        self._announce(f"今天是{name}，祝你有開心的一天" if name else "今天是特別的日子，別忘了送上祝福喔")
+
+  def _new_year(self, now: datetime) -> None:
+    """跨年倒數。"""
+    if self._counting or (now.month, now.day, now.hour, now.minute) != (12, 31, 23, 59):
+      return
+    left = 60 - now.second - now.microsecond / 1_000_000
+    if left > 16:
+      return
+    self._counting = True
+    for number in range(10, 0, -1):
+      if left > number:
+        QTimer.singleShot(int((left - number) * 1000), bind(self.notice.emit, f"跨年倒數 {number}"))
+    QTimer.singleShot(int(left * 1000), bind(self._happy_new_year, now.year + 1))
+
+  def _happy_new_year(self, year: int) -> None:
+    self._counting = False
+    self.mood_requested.emit("happy")
+    self._announce(f"{year} 年新年快樂！新的一年也請多多指教")
 
   def _welcome_line(self) -> str:
     if self._is_sulking():
@@ -897,11 +1109,25 @@ class Brain(QObject):
 
   def _on_weather(self, weather: str) -> None:
     now = datetime.now()
+    self._live()
+    special, cares, absent = self._special_days(), self._due_cares()[:2], self._absent_days
+
+    def done():
+      self._cared(cares)
+      self._absent_days = 0
+      if special:
+        self._celebrated()
+
+    story = stories.episode(self.state["story"])
     today = _logical_day(now).isoformat()
     last = max((day for day in self.journal if day < today), default="")
     reminders = "；".join(f"{i['due'][11:16]} {i['text']}" for i in self.reminders.today())
     facts = [
         f"今天日期：{now:%m月%d日}",
+        *special,
+        *(companion.care_text(note, stage) for note, stage in cares),
+        f"主人 {absent} 天沒來了。開心地歡迎他，不抱怨、不說等很久，再說說你這幾天的生活：{story or '過得很平靜'}"
+        if absent >= 2 else "",
         f"天氣：{weather}" if weather else "",
         f"今天的提醒：{reminders or '沒有'}",
         f"上次的日記（{last}）：{self.journal[last][-500:]}" if last else "",
@@ -911,6 +1137,7 @@ class Brain(QObject):
         "不要編造沒有列出的內容。\n" + "\n".join(filter(None, facts)) + "）",
         "（整理今天的消息...）",
         tools=False,
+        done=done,
     )
 
   # ----------------- 提醒 -----------------
@@ -934,6 +1161,7 @@ class Brain(QObject):
       if hasattr(worker, "cancel"):
         worker.cancel()
     local_ai.server.stop()
+    self.ambience.close()
     self.speech.close()
     stopped = all([worker.wait(1500) for worker in list(self._alive)])
     return stopped and self.speech.isFinished()

@@ -336,6 +336,13 @@ class LLMClient:
 
   def _request(self, payload: dict, on_text) -> dict:
     self._limit = payload.get("max_tokens")
+    shown = []
+
+    def show(text):
+      shown.append(True)
+      if on_text:
+        on_text(text)
+
     for _ in range(5):
       body = self._apply_quirks(payload)
       response = self._http("POST", self._chat_path, body)
@@ -343,10 +350,10 @@ class LLMClient:
       try:
         if response.status_code == 200:
           if self.kind == "anthropic":
-            return self._read_anthropic(response, on_text)
+            return self._read_anthropic(response, on_text and show)
           if self.kind == "ollama":
-            return self._read_ollama(response, on_text)
-          return self._read_openai(response, on_text)
+            return self._read_ollama(response, on_text and show)
+          return self._read_openai(response, on_text and show)
         detail = _error_detail(response)
         if response.status_code in (400, 422) and self._learn_quirk(detail, body):
           continue
@@ -360,6 +367,8 @@ class LLMClient:
         if self._cancelled:
           raise Cancelled() from e
         if isinstance(e, OSError):  # requests 的例外都屬於 OSError
+          if self._builtin and server.crashed() and not shown:
+            continue  # 還沒說出任何字，重新啟動後再回答一次
           raise LLMError("回覆到一半時連線中斷") from e
         raise LLMError("AI 服務回傳了看不懂的內容") from e
       finally:
