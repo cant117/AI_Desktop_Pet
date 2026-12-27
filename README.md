@@ -6,7 +6,7 @@
 
 ## 下載
 
-到 [Releases](https://github.com/cant117/AI_Desktop_Pet/releases/latest) 下載 `Xiaoyu_Diary.zip`，解壓縮後執行 `曉妤日記.exe`，不需要安裝 Python。
+到 [Releases](https://github.com/cant117/Xiaoyu_Diary/releases/latest) 下載 `Xiaoyu_Diary.zip`，解壓縮後執行 `曉妤日記.exe`，不需要安裝 Python。
 
 - 需要 64 位元的 Windows 10 或 11
 - 從舊版「AI 桌寵」更新：先結束舊的，解壓縮到新的位置就好，設定、記憶和日記會自動接上，舊的程式資料夾可以刪除

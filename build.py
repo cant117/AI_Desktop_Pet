@@ -51,7 +51,7 @@ Windows 可能會顯示「已保護您的電腦」，這是因為程式沒有購
 移除程式前，請先關閉開機自動啟動。
 
 本程式以 GPL v3 授權，條款見 LICENSE.txt，原始碼：
-https://github.com/cant117/AI_Desktop_Pet
+https://github.com/cant117/Xiaoyu_Diary
 """
 
 
