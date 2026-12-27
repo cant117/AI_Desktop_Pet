@@ -347,7 +347,7 @@ class PetWindow(QWidget):
 
   def _on_reply(self, text: str, mood: str):
     self.say(text)
-    self._js(f"setMood({json.dumps(mood)})")
+    self._js(f"reply({json.dumps(text)}, {json.dumps(mood)})")
 
   def _on_focus(self, phase: str, seconds: int):
     if phase:

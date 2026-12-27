@@ -19,6 +19,7 @@ NAME = "AI_Desktop_Pet"
 RESOURCES = [
     "web/index.html",
     "web/catgirl.js",
+    "web/catgirl_art.js",
     "assets/icon.png",
     "assets/arrow_up.png",
     "assets/arrow_down.png",

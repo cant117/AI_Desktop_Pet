@@ -28,7 +28,6 @@
       width: 100vw;
       height: 100vh;
       display: none;
-      transform-origin: 50% 0;
     }
   </style>
 
@@ -41,7 +40,8 @@
   <canvas id="live2d-canvas"></canvas>
 
   <!-- 內建角色：沒有匯入 Live2D 模型時使用 -->
-  <svg id="builtin" viewBox="0 0 460 540"></svg>
+  <div id="builtin"></div>
+  <script src="catgirl_art.js"></script>
   <script src="catgirl.js"></script>
 
   <script>
@@ -161,6 +161,7 @@
       if (config && config.builtin) {
         clearTimeout(expressionTimeout);
         BuiltinCharacter.setMood(mood);
+        BuiltinCharacter.react(mood, duration);
         expressionTimeout = setTimeout(() => BuiltinCharacter.setMood(''), duration);
         return;
       }
@@ -173,6 +174,15 @@
         resetExpression();
         if (mood) playMotion();
       }
+    }
+
+    /** 收到回覆：切換表情，內建角色還會依內容做手勢 */
+    function reply(text, mood) {
+      setMood(mood);
+      if (!config || !config.builtin) return;
+      const time = BuiltinCharacter.act(text, mood);
+      clearTimeout(expressionTimeout);
+      expressionTimeout = setTimeout(() => BuiltinCharacter.setMood(''), Math.max(5000, time));
     }
 
     /** effect 為 "exp:表情名稱" 或 "motion:動作群組" */
