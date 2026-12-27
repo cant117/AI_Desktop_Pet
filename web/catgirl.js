@@ -442,10 +442,12 @@
   }
 
   // ----------------- 手臂 -----------------
-  // 袖子留在上臂，前臂繞手肘（袖口）轉動，手掌繞手腕轉動。都以畫面左邊那隻手為準，右邊用鏡射
+  // 袖子留在上臂，前臂繞手肘轉動，手掌繞手腕轉動。手臂彎起來時手肘會先伸出袖口，才不會從布料中間穿出來。都以畫面左邊那隻手為準，右邊用鏡射
   const SHOULDER = [118, 258], ELBOW = [101, 300], WRIST = [56, 398.9];
   const REACH = Math.hypot(WRIST[0] - ELBOW[0], WRIST[1] - ELBOW[1]);
   const AXIS = [(WRIST[0] - ELBOW[0]) / REACH, (WRIST[1] - ELBOW[1]) / REACH];
+  const OUT = 22; // 手臂彎起來時，手肘伸出袖口多遠
+  const UPPER = [-0.24, 0.971], UPPER_TURN = Math.atan2(-UPPER[0], UPPER[1]) * 180 / Math.PI; // 上臂的方向
   const REST = { a: 0, k: 1, h: 0, hand: 'rest' };
   /*
    * a：前臂角度，0 是自然下垂，156 是朝正上方，負值是往身體前面收
@@ -453,16 +455,16 @@
    * lift：上臂抬起的程度，sway：來回擺動 [前臂幅度, 手腕幅度, 每秒次數]，both：兩手相同，turns：兩手輪流，other：另一隻手（單手動作時自然垂下）
    */
   const GESTURES = {
-    wave: { a: 154, k: 1, h: 0, hand: 'open', sway: [9, 20, 1.25], lift: 1.7, other: REST, time: 3000 },
-    cheer: { a: 148, k: 1, h: 4, hand: 'open', sway: [6, 9, 1.8], lift: 1.7, both: true, time: 2600 },
-    paw: { a: 166, k: 1, h: -4, hand: 'curl', sway: [5, 12, 1.1], lift: 1.4, both: true, turns: true, time: 3000 },
-    point: { a: 156, k: 1, h: 0, hand: 'point', sway: [4, 6, 0.9], other: REST, time: 2800 },
-    think: { a: 184, k: 1, h: -30, hand: 'chin', sway: [1, 4, 0.45], lift: 2.1, other: REST, time: 3000 },
-    cheek: { a: 177, k: 0.97, h: -10, hand: 'soft', sway: [1.2, 4, 0.6], lift: 1.6, other: REST, time: 3200 },
-    heart: { a: 191, k: 0.9, h: 20, hand: 'soft', sway: [1.2, 3, 0.55], lift: 1.5, other: REST, time: 3000 },
+    wave: { a: 154, k: 1.06, h: 0, hand: 'open', sway: [9, 20, 1.25], lift: 1.7, other: REST, time: 3000 },
+    cheer: { a: 148, k: 1.06, h: 4, hand: 'open', sway: [6, 9, 1.8], lift: 1.7, both: true, time: 2600 },
+    paw: { a: 166, k: 1.06, h: -4, hand: 'curl', sway: [5, 12, 1.1], lift: 1.4, both: true, turns: true, time: 3000 },
+    point: { a: 156, k: 1.06, h: 0, hand: 'point', sway: [4, 6, 0.9], other: REST, time: 2800 },
+    think: { a: 186, k: 1.13, h: -30, hand: 'chin', sway: [1, 4, 0.45], lift: 2.7, other: REST, time: 3000 },
+    cheek: { a: 178, k: 1.14, h: -10, hand: 'soft', sway: [1.2, 4, 0.6], lift: 2.5, other: REST, time: 3200 },
+    heart: { a: 194, k: 1.05, h: 36, hand: 'back', sway: [1.2, 3, 0.55], lift: 2.1, other: REST, time: 3000 },
     fold: { a: -71, k: 1, h: -8, hand: 'fold', sway: [0.8, 2, 0.4], both: true, time: 3600 },
     startle: { a: 157, k: 0.96, h: 0, hand: 'open', sway: [1.5, 3, 4], both: true, quick: 1.7, time: 2000 },
-    huff: { a: -10, k: 0.84, h: 4, hand: 'paw', sway: [4, 5, 3], both: true, turns: true, time: 2600 },
+    huff: { a: -10, k: 0.84, h: 4, hand: 'fist', sway: [4, 5, 3], both: true, turns: true, time: 2600 },
     offer: { a: 131, k: 0.76, h: -24, hand: 'open', flat: 0.88, sway: [5, 7, 0.7], both: true, time: 2600 },
   };
   const LETTER_MS = 190, MOST_LINES = 6; // 唸一個字大約多久；很長的回覆只配合前幾句
@@ -579,7 +581,7 @@
   const chain = (...list) => list.reduce(times);
 
   const ROWS = 7; // 手掌切成幾段，才能彎
-  const quads = new Float32Array((3 * 6 + ROWS * 6) * 2 * 5);
+  const quads = new Float32Array((4 * 6 + ROWS * 6) * 2 * 5);
   function placeArms(body) {
     let at = 0;
     quads.fill(0);
@@ -617,10 +619,12 @@
       }
     };
     for (const arm of arms) {
+      const bent = step(14, 60, Math.abs(arm.a)), up = step(90, 140, arm.a);
       const base = chain(arm.side < 0 ? shift(body.x, body.y) : [-1, 0, 0, 1, CX * 2 + body.x, body.y], shift(arm.ex, arm.ey));
       // 上臂抬起時袖子跟著往外轉一點，手肘位置也跟著動
-      const sleeve = chain(base, shift(...SHOULDER), rotate(-arm.ey * 0.7), shift(-SHOULDER[0], -SHOULDER[1]));
-      const elbow = shift(sleeve[0] * ELBOW[0] + sleeve[2] * ELBOW[1] + sleeve[4], sleeve[1] * ELBOW[0] + sleeve[3] * ELBOW[1] + sleeve[5]);
+      const sleeve = chain(base, shift(...SHOULDER), rotate(-arm.ey * 0.7), [1 - 0.14 * bent * (up + step(158, 176, arm.a)), 0, 0, 1, 0, 0], shift(-SHOULDER[0], -SHOULDER[1]));
+      const ex = ELBOW[0] + UPPER[0] * OUT * bent, ey = ELBOW[1] + UPPER[1] * OUT * bent;
+      const elbow = shift(sleeve[0] * ex + sleeve[2] * ey + sleeve[4], sleeve[1] * ex + sleeve[3] * ey + sleeve[5]);
       const joint = chain(elbow, [arm.side < 0 ? 1 : -1, 0, 0, 1, 0, 0], rotate(arm.a));
       // 沿著前臂方向縮短
       const [ax, ay] = AXIS, s = arm.k - 1;
@@ -629,7 +633,7 @@
       const wrist = chain(joint, shift(AXIS[0] * REACH * arm.k, AXIS[1] * REACH * arm.k));
       const wide = arm.turn * arm.flat, long = 0.7 + 0.3 * step(0.3, 0.62, arm.k);
       const flip = chain(rotate(LEAN), [wide, 0, 0, long, 0, 0], rotate(-LEAN));
-      const raised = arm.hand !== 'rest', front = arm.y < 18; // 舉起來時前臂在袖子前面
+      const raised = arm.hand !== 'rest', front = arm.y < -14; // 舉起來時前臂在袖子前面
       const hand = raised
         ? chain(wrist, rotate(arm.h), flip, rotate(180 + LEAN), [1.12, 0, 0, 1.12, 0, 0], shift(-40, -73))
         : chain(wrist, rotate(arm.h), flip, shift(-WRIST[0], -WRIST[1]));
@@ -637,6 +641,7 @@
         if (raised) putBent(arm.hand, hand, 40, 73, arm.bend); // 重畫的手掌塞進袖口裡
         put('fore', fore, 1);
       };
+      if (bent > 0) put('upper', chain(elbow, [arm.side < 0 ? 1 : -1, 0, 0, 1, 0, 0], rotate(UPPER_TURN - arm.ey * 0.7), [clamp(arm.k, 0.6, 1), 0, 0, 1, 0, 0]), 1);
       if (!front) drawFore();
       put('sleeve', sleeve, 1);
       if (front) drawFore();
