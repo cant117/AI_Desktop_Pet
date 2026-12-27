@@ -115,8 +115,23 @@ _WANTS_ACTION = re.compile(
 )
 
 
+_WANTS_LOOK = re.compile(r"螢幕|畫面|我在(?:幹嘛|幹什麼|做什麼|看什麼|玩什麼)|look_at_screen")
+# 人設很長時，Ollama 的小模型幾乎不會呼叫工具，所以先用這段簡短的提示單獨問一次
+TOOL_PICKER = (
+    "你負責判斷主人這句話要不要使用工具。需要時呼叫對應的工具，不需要時只回答「不用」。"
+)
+
+
 def wants_action(text: str) -> bool:
   return bool(_WANTS_ACTION.search(text))
+
+
+def wants_look(text: str) -> bool:
+  return bool(_WANTS_LOOK.search(text))
+
+
+def may_need_tool(text: str) -> bool:
+  return wants_action(text) or wants_look(text)
 
 
 def spoken_repeat(text: str) -> str:

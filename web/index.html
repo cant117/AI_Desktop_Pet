@@ -176,6 +176,11 @@
       }
     }
 
+    /** 等 AI 開始回答時的動作，只有內建角色有 */
+    function ponder(on) {
+      if (config && config.builtin) BuiltinCharacter.ponder(on);
+    }
+
     /** 收到回覆：切換表情，內建角色還會依內容做手勢 */
     function reply(text, mood) {
       setMood(mood);

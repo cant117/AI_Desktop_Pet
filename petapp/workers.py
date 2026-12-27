@@ -11,10 +11,12 @@ from .local_ai import install
 from .memory import diary_prompt, parse_diary
 from .text import MOOD_INSTRUCTION, clean_reply
 from .tools import (
+    TOOL_PICKER,
     VISION_SYSTEM,
     capture_screen,
     get_active_window,
     image_message,
+    wants_look,
 )
 
 COMPANION_TOKENS = 150
@@ -52,9 +54,14 @@ class ChatWorker(QThread):
       image=None,
       vision_profile=None,
       remember=None,
+      tool_request="",
   ):
-    """runner 為 None 時不提供工具；remember 是寫進對話記錄的簡短版本。"""
+    """runner 為 None 時不提供工具；remember 是寫進對話記錄的簡短版本。
+
+    tool_request 有內容時，先單獨判斷這句話要用哪個工具並執行，再請角色說出結果。
+    """
     super().__init__()
+    self._tool_request = tool_request
     self.remember = remember or prompt
     self._prompt = prompt
     self._image = image
@@ -64,7 +71,7 @@ class ChatWorker(QThread):
     self._system = system
     self._history = list(history)
     self._cancelled = False
-    self._runner = runner
+    self._runner = self._run_tool = runner
     self._max_tokens = max_tokens
     self._temperature = temperature
     self._last_partial = ""
@@ -97,6 +104,26 @@ class ChatWorker(QThread):
         "content": f"{self._prompt}\n\n圖片內容（由視覺模型描述）：\n{seen.strip()}",
     }
 
+  def _use_tools_first(self) -> None:
+    system = f"{TOOL_PICKER}現在是 {now_text()}。"
+    # 主人沒有提到螢幕，就不讓模型自己決定去看
+    tools = [
+        tool for tool in self._runner.definitions()
+        if tool["name"] != "look_at_screen" or wants_look(self._tool_request)
+    ]
+    calls = self._client.pick_tools(system, self._tool_request, tools)
+    results = []
+    for name, arguments in calls:
+      if self._cancelled:
+        raise Cancelled()
+      results.append(self._runner(name, arguments))
+    if results:
+      self._prompt += (
+          "\n（你剛才已經動手做了，結果是：" + "；".join(results)
+          + "。用自己的話簡短告訴主人結果，沒有成功就老實說。最後加一個神情標記。）"
+      )
+      self._run_tool = lambda name, arguments: "剛才已經做過了，不用再做一次"
+
   def _on_text(self, raw):
     text, _ = clean_reply(raw, streaming=True)
     if text and text != self._last_partial:
@@ -105,13 +132,15 @@ class ChatWorker(QThread):
 
   def run(self):
     try:
+      if self._tool_request and self._runner:
+        self._use_tools_first()
       raw = self._client.chat(
           self._system,
           self._history + [self._message()],
           max_tokens=self._max_tokens,
           temperature=self._temperature,
           tools=self._runner.definitions() if self._runner else None,
-          run_tool=self._runner,
+          run_tool=self._run_tool,
           on_text=self._on_text,
       )
       text, mood = clean_reply(raw)

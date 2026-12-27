@@ -43,13 +43,22 @@ from petapp.live2d import (
     list_characters,
     list_models,
 )
-from petapp.llm import Cancelled, LLMClient, LLMError
+from petapp.llm import Cancelled, LLMClient, LLMError, is_ollama
 from petapp import diary
 from petapp.memory import ReminderStore, check_changes, first_due, memory_prompt, merge_memory, parse_diary
-from petapp.persona import DEFAULT_CARD, clean_card, from_file, to_file
+from petapp.persona import DEFAULT_CARD, clean_card, doing, from_file, to_file
 from petapp.state import StateStore
-from petapp.text import SentenceSplitter, clean_reply, speakable, to_traditional, with_mood
-from petapp.tools import TOOLS, ToolRunner, spoken_repeat, wants_action
+from petapp.text import (
+    SentenceSplitter,
+    clean_reply,
+    delivery,
+    for_history,
+    speakable,
+    to_traditional,
+    with_mood,
+)
+from petapp.tools import TOOLS, ToolRunner, may_need_tool, spoken_repeat, wants_action
+from petapp.workers import ChatWorker
 from petapp.voice import MAX_SPOKEN, TOO_LONG, Line, brighten, mouth_envelope
 
 
@@ -149,6 +158,103 @@ class LLMTest(unittest.TestCase):
     self.assertEqual(messages[-2]["tool_calls"][0]["id"], "a")
     self.assertEqual(messages[-1], {"role": "tool", "tool_call_id": "a", "content": "ok"})
 
+  def ollama(self, *replies, **profile):
+    """假的伺服器不在 11434，所以直接指定格式。"""
+    server, client = self.serve(*[
+        (status, "\n".join(map(json.dumps, events)).encode() if isinstance(events, list) else events)
+        for status, events in replies
+    ], extra={"reasoning_effort": "none"}, **profile)
+    client.kind = "ollama"
+    return server, client
+
+  def test_ollama_native(self):
+    call = {"function": {"name": "set_reminder", "arguments": {"minutes": 5}}}
+    server, client = self.ollama(
+        (200, [{"message": {"content": "", "tool_calls": [call]}}, {"done": True, "done_reason": "stop"}]),
+        (200, [{"message": {"content": "設"}}, {"message": {"content": "好了"}}, {"done": True}]),
+    )
+    seen, ran = [], []
+    reply = self.ask(
+        client, tools=TOOLS, run_tool=lambda n, a: ran.append((n, a)) or "ok", on_text=seen.append
+    )
+    self.assertEqual((reply, seen), ("設好了", ["設", "設好了"]))
+    self.assertEqual(ran, [("set_reminder", {"minutes": 5})])
+    path, _, body = server.requests[0]
+    self.assertEqual(path, "/api/chat")
+    self.assertEqual(body["options"]["num_ctx"], 8192)
+    self.assertIs(body["think"], False)
+    self.assertNotIn("reasoning_effort", body)
+    messages = server.requests[1][2]["messages"]
+    self.assertEqual(messages[-2]["tool_calls"], [call])
+    self.assertEqual(messages[-1], {"role": "tool", "tool_name": "set_reminder", "content": "ok"})
+
+  def test_ollama_long_text_and_images(self):
+    server, client = self.ollama(*[(200, [{"message": {"content": "好"}, "done": True}])] * 2)
+    client.chat("系統", [{"role": "user", "content": "字" * 12000}])
+    self.assertEqual(server.requests[0][2]["options"]["num_ctx"], 16384)
+    client.chat("系統", [{"role": "user", "content": [
+        {"type": "image", "data": "QUJD"}, {"type": "text", "text": "這是什麼"}]}])
+    self.assertEqual(
+        server.requests[1][2]["messages"][1],
+        {"role": "user", "content": "這是什麼", "images": ["QUJD"]},
+    )
+
+  def test_ollama_errors(self):
+    _, client = self.ollama((404, {"error": "model 'm' not found"}))
+    with self.assertRaisesRegex(LLMError, "找不到這個模型"):
+      self.ask(client)
+    _, client = self.ollama((200, [{"message": {"content": "嗨"}}, {"error": "out of memory"}]))
+    with self.assertRaisesRegex(LLMError, "out of memory"):
+      self.ask(client)
+    server, client = self.ollama(
+        (400, {"error": "m does not support tools"}), (200, [{"message": {"content": "好"}}])
+    )
+    self.assertEqual(self.ask(client, tools=TOOLS, run_tool=lambda n, a: "ok"), "好")
+    self.assertNotIn("tools", server.requests[1][2])
+
+  def test_ollama_retries_when_stuck(self):
+    server, client = self.ollama(
+        (200, [{"message": {"content": "啊啊啊"}}, {"error": "prediction aborted, token repeat limit reached"}]),
+        (200, [{"message": {"content": "好"}}]),
+    )
+    self.assertEqual(self.ask(client), "好")
+    self.assertEqual(len(server.requests), 2)
+
+  def test_tools_are_picked_first(self):
+    call = {"function": {"name": "set_reminder", "arguments": {"minutes": 10, "content": "洗衣服"}}}
+    server, client = self.ollama(
+        (200, [{"message": {"tool_calls": [call]}}]),
+        (200, [{"message": {"content": "", "tool_calls": [call]}}]),
+        (200, [{"message": {"content": "設好了[開心]"}}]),
+    )
+    ran, said = [], []
+
+    class Runner:
+      definitions = staticmethod(lambda: TOOLS)
+
+      def __call__(self, name, arguments):
+        ran.append((name, arguments))
+        return "提醒已設定"
+
+    worker = ChatWorker({}, "人設", [], "提醒我洗衣服", Runner(), 99, 0.7, tool_request="提醒我洗衣服")
+    worker._client = client
+    worker.succeeded.connect(lambda *reply: said.append(reply))
+    worker.run()
+    self.assertEqual(said, [("設好了", "happy")])
+    self.assertEqual(ran, [("set_reminder", {"minutes": 10, "content": "洗衣服"})])  # 不會重複設定
+    self.assertNotIn("人設", server.requests[0][2]["messages"][0]["content"])
+    self.assertNotIn("look_at_screen", json.dumps(server.requests[0][2]["tools"]))
+    self.assertIn("提醒已設定", server.requests[1][2]["messages"][-1]["content"])
+    self.assertTrue(may_need_tool("你看我螢幕") and not may_need_tool("你好可愛"))
+
+  def test_ollama_detection(self):
+    url = lambda base, kind="openai": {"kind": kind, "base_url": base}
+    self.assertTrue(is_ollama(url("http://localhost:11434/v1")))
+    self.assertEqual(LLMClient(url("http://localhost:11434/v1/")).base_url, "http://127.0.0.1:11434")
+    for profile in (url("http://localhost:1234/v1"), url("https://ollama.com/v1"),
+                    url("http://localhost:x/v1"), url(""), url("http://localhost:11434", "anthropic"), None):
+      self.assertFalse(is_ollama(profile))
+
   def test_tool_loop_is_bounded(self):
     call = [{"choices": [{"delta": {"tool_calls": [
         {"index": 0, "id": "a", "function": {"name": "x", "arguments": "{}"}}]},
@@ -223,7 +329,7 @@ class LLMTest(unittest.TestCase):
 
   def test_localhost_skips_slow_ipv6(self):
     url = lambda text: LLMClient({"base_url": text}).base_url
-    self.assertEqual(url("http://localhost:11434/v1/"), "http://127.0.0.1:11434/v1")
+    self.assertEqual(url("http://localhost:1234/v1/"), "http://127.0.0.1:1234/v1")
     self.assertEqual(url("http://localhost.example.com/v1"), "http://localhost.example.com/v1")
 
   def test_cancel_interrupts_stream(self):
@@ -421,6 +527,27 @@ class LocalTest(unittest.TestCase):
     self.assertEqual(splitter.feed("我看一下喔。好"), ["我看一下喔。"])
     self.assertEqual(splitter.feed("現在是晴天。", final=True), ["現在是晴天。"])
 
+  def test_delivery(self):
+    self.assertEqual(speakable("（笑）欸嘿嘿～～曉妤在喵～"), "欸嘿嘿～，曉妤在喵～")
+    slow, normal, quick = (delivery(x) for x in ("嗚…", "好喔。」", "太好了！！"))
+    self.assertLess(slow[0], normal[0])
+    self.assertLess(normal[0], quick[0])
+    self.assertGreater(slow[2], quick[2])
+    self.assertEqual(delivery("沒有標點")[:2], (0, 0))
+    self.assertEqual(for_history("（抖耳朵）好喔（笑）！"), "好喔！")
+    self.assertEqual(for_history("（點頭）"), "（點頭）")
+    self.assertEqual(for_history("欸？嗯…主人累了嗎"), "主人累了嗎")
+    self.assertEqual([for_history(x) for x in ("嗯…", "欸嘿嘿，好呀", "啊哈哈")], ["嗯…", "欸嘿嘿，好呀", "啊哈哈"])
+    self.assertEqual(to_traditional("想吃什么？十分鐘后，皇后和老么"), "想吃什麼？十分鐘後，皇后和老么")
+    self.assertEqual(clean_reply("加油！[鼓勵]"), ("加油！", ""))
+    self.assertEqual(clean_reply("歡迎回來～（開心）"), ("歡迎回來～", "happy"))
+    self.assertEqual(clean_reply("設好了\\[開心\\]"), ("設好了", "happy"))
+    for end in ("\\", "\\[", "\\[開", "\\[開心", "\\[開心\\"):
+      self.assertEqual(clean_reply("設好了" + end, streaming=True)[0], "設好了")
+    now = datetime(2026, 12, 27, 21, 10)
+    self.assertEqual(doing(now), doing(now.replace(minute=50)))
+    self.assertTrue(all(doing(now.replace(hour=h)) for h in range(24)))
+
   def test_speech_line(self):
     gate = threading.Event()
 
@@ -455,7 +582,7 @@ class LocalTest(unittest.TestCase):
                           ("d", {"role": default, "pitch": 5})):
       config.character(folder, create=True)["voice"] = voice
     tuning = lambda folder: tuple(config.voice(folder)[k] for k in ("pitch", "rate", "tone"))
-    self.assertEqual((tuning("a"), tuning("b")), ((-8, 3, 16),) * 2)
+    self.assertEqual((tuning("a"), tuning("b")), (tuple(GIRL_TUNING[k] for k in ("pitch", "rate", "tone")),) * 2)
     self.assertEqual(tuning("c"), (10, 6, 0))  # 其他聲音維持原樣
     self.assertEqual(tuning("d"), (5, 6, 0))  # 自己調過的不改
 

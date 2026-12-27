@@ -29,6 +29,7 @@ BASE_SIZE = QSize(230, 270)
 MIN_WIDTH = 270
 BUBBLE_LIMIT = 220
 BUBBLE_SECONDS = 20
+PONDER_MS = 1500  # 回覆比這個時間還慢，才做出思考的動作
 DRAG_THRESHOLD = 6
 
 
@@ -73,6 +74,9 @@ class PetWindow(QWidget):
 
     self._bubble_timer = QTimer(self, singleShot=True)
     self._bubble_timer.timeout.connect(self._hide_bubble)
+    self._ponder_timer = QTimer(self, singleShot=True)
+    self._ponder_timer.timeout.connect(self._ponder)
+    self._pondering = False
 
     self._track_timer = QTimer(self, interval=50)
     self._track_timer.timeout.connect(self._track_cursor)
@@ -180,10 +184,10 @@ class PetWindow(QWidget):
 
   def _connect_brain(self):
     brain = self.brain
-    brain.thinking.connect(lambda hint: self.say(hint, hold=True))
-    brain.partial.connect(lambda text: self.say(text, hold=True))
+    brain.thinking.connect(self._on_thinking)
+    brain.partial.connect(self._on_partial)
     brain.replied.connect(self._on_reply)
-    brain.failed.connect(lambda message: self.say(message, error=True))
+    brain.failed.connect(self._on_failed)
     brain.notice.connect(self.say)
     brain.reminder_due.connect(self._on_reminder)
     brain.companion_changed.connect(self.companion_button.setChecked)
@@ -345,7 +349,37 @@ class PetWindow(QWidget):
     self.bubble.hide()
     self._relayout()
 
+  def _on_thinking(self, hint: str):
+    """等回覆時不顯示提示文字，等久一點才用動作表示他在想。"""
+    self._ponder_timer.start(PONDER_MS)
+    if hint:
+      self.say(hint, hold=True)
+    else:
+      self._bubble_timer.stop()
+      self.bubble.hide()
+      self._relayout()
+
+  def _on_partial(self, text: str):
+    self._stop_pondering()
+    self.say(text, hold=True)
+
+  def _on_failed(self, message: str):
+    self._stop_pondering()
+    self.say(message, error=True)
+
+  def _stop_pondering(self):
+    if self._ponder_timer.isActive():
+      self._ponder_timer.stop()
+    elif self._pondering:
+      self._js("ponder(false)")
+    self._pondering = False
+
+  def _ponder(self):
+    self._pondering = True
+    self._js("ponder(true)")
+
   def _on_reply(self, text: str, mood: str):
+    self._stop_pondering()
     self.say(text)
     self._js(f"reply({json.dumps(text)}, {json.dumps(mood)})")
 

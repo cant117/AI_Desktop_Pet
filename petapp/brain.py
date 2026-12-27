@@ -17,13 +17,14 @@ from . import diary
 from .diary import logical_day as _logical_day
 from .files import Attachment
 from .live2d import list_characters
-from .llm import LLMClient
+from .llm import LLMClient, is_ollama, runs_locally
 from .local_ai import is_builtin
 from .memory import ReminderStore, check_changes, memory_prompt, merge_memory
+from .persona import CHAT_NOTE, CHAT_RULE, doing
 from .state import StateStore
 from .system import idle_seconds
-from .text import with_mood
-from .tools import TOOL_NOTE, TOOL_RULE, ToolRunner, wants_action
+from .text import for_history, with_mood
+from .tools import TOOL_NOTE, TOOL_RULE, ToolRunner, may_need_tool, wants_action
 from .voice import ListenWorker, SpeechPlayer
 from .weather import WeatherError, fetch_weather
 from .workers import (
@@ -134,7 +135,7 @@ def _idle_events(can_look: bool) -> list:
 
 class Brain(QObject):
   user_said = pyqtSignal(str)
-  thinking = pyqtSignal(str)
+  thinking = pyqtSignal(str)  # 開始等回覆。有文字時先顯示那段文字，沒有就等 AI 寫出來
   partial = pyqtSignal(str)
   replied = pyqtSignal(str, str)  # 文字, 情緒
   failed = pyqtSignal(str)
@@ -325,8 +326,9 @@ class Brain(QObject):
         diary.recent(self.journal, today),
         self.bond.prompt(self.config.card(self.folder)["stages"]) if self.config["bond_enabled"] else "",
         TOOL_RULE if tools else "",
-        # 內建大腦的時間寫在訊息裡：開頭的提示不變，就不用每分鐘重讀一次
-        clock=not is_builtin(self.config.chat_profile()),
+        CHAT_RULE,
+        # 本機模型的時間寫在訊息裡：開頭的提示不變，就不用每分鐘重讀一次
+        clock=not runs_locally(self.config.chat_profile()),
     )
 
   def send(self, text: str) -> None:
@@ -335,9 +337,13 @@ class Brain(QObject):
       self.user_said.emit(text)
       self.restart_idle_timer()
       self._react("chat")
-      note = TOOL_NOTE if wants_action(text) else ""
+      profile = self.config.chat_profile()
+      note = TOOL_NOTE if wants_action(text) and not is_ollama(profile) else ""
       found = diary.recall(self.journal, text, _logical_day(datetime.now()))
-      self._ask(found + text + note, "思考中...", remember=text)
+      now = f"（你剛才正在{doing(datetime.now())}）\n"
+      if not note and runs_locally(profile):
+        note = CHAT_NOTE  # 要他做事時不加，否則小模型會只顧著聊天、忘記呼叫工具
+      self._ask(now + found + text + note, "", remember=text)
 
   def send_file(self, attachment: Attachment, request: str) -> None:
     vision = self.config.vision_profile()
@@ -433,13 +439,18 @@ class Brain(QObject):
       self._chat.cancel()  # 新訊息優先，舊的回覆直接作廢
     self._line = None
     self.speech.stop_speaking()
-    if is_builtin(profile):
+    if self._diary_worker and is_ollama(profile):
+      self._diary_worker.cancel()  # Ollama 一次只做一件事，先回答主人，日記等安靜時再寫
+    if runs_locally(profile):
       extra.setdefault("remember", prompt)
       prompt = f"（現在是 {now_text()}）\n{prompt}"
-      if not local_ai.server.running:
+      if is_builtin(profile) and not local_ai.server.running:
         hint = "（剛睡醒，等我一下下...）"
     self.thinking.emit(hint)
     runner = self._tool_runner(extra.get("remember") or "") if tools else None
+    request = extra.get("remember") or prompt
+    if tools and is_ollama(profile) and may_need_tool(request):
+      extra["tool_request"] = request
     worker = ChatWorker(
         profile,
         self._system_prompt(tools),
@@ -467,9 +478,9 @@ class Brain(QObject):
 
   # ----------------- 內建大腦 -----------------
   def warm_up(self) -> None:
-    """先把內建大腦載入，第一句話才不用等。"""
+    """先把本機的模型載入，第一句話才不用等。"""
     profile = self.config.chat_profile()
-    if is_builtin(profile) and self.config.can_chat():
+    if runs_locally(profile) and self.config.can_chat():
       client = LLMClient(profile)
       system, tools = self._system_prompt(), self._tool_runner().definitions()
       worker = TaskWorker(lambda: client.warm_up(system, tools))
@@ -598,7 +609,7 @@ class Brain(QObject):
     # 只保留一問一答的文字，裁切時就不會留下半截的工具呼叫
     self.history += [
         {"role": "user", "content": prompt},
-        {"role": "assistant", "content": with_mood(reply, mood)},
+        {"role": "assistant", "content": with_mood(for_history(reply), mood)},
     ]
     del self.history[: -2 * max(1, self.config["history_turns"])]
     if self.config["diary_enabled"]:

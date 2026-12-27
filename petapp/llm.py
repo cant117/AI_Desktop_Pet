@@ -1,8 +1,10 @@
-"""AI 服務連線：支援 OpenAI 相容格式與 Claude 原生格式，含串流與工具呼叫。
+"""AI 服務連線：支援 OpenAI 相容格式、Claude 與 Ollama 原生格式，含串流與工具呼叫。
 
 對話內容使用中立格式：
   {"role": "user" | "assistant", "content": 文字 或 [區塊, ...]}
   區塊為 {"type": "text", "text": ...} 或 {"type": "image", "data": base64 JPEG}
+
+Ollama 走原生介面：相容介面不能指定對話長度，預設只有 4096，超過時會默默丟掉人設和記憶。
 """
 
 import json
@@ -21,6 +23,9 @@ LOCAL_READ_TIMEOUT = 240  # 本機模型第一次載入可能要一兩分鐘
 MAX_TOOL_ROUNDS = 4
 # 會先思考的模型，思考過程也算在輸出上限內，所以要多留空間
 THINKING_HEADROOM = 2048
+OLLAMA_PORT = 11434
+OLLAMA_CONTEXTS = (8192, 16384, 32768)  # 挑裝得下的最小值，越大越吃顯示卡記憶體
+OLLAMA_KEEP_ALIVE = "15m"  # 聊天中間停一下，不用重新載入模型
 
 # 記住各模型不接受的參數，之後就不必每次都先失敗一次
 _quirks: dict = {}
@@ -54,10 +59,25 @@ def _error_detail(response) -> str:
   return str(error)
 
 
+def is_ollama(profile) -> bool:
+  if not profile or profile.get("kind", "openai") != "openai":
+    return False
+  url = profile.get("base_url", "").strip()
+  try:
+    return is_local(url) and urlparse(url).port == OLLAMA_PORT
+  except ValueError:
+    return False
+
+
+def runs_locally(profile) -> bool:
+  """模型在這台電腦上執行：提示的開頭不變就不用重讀，也需要先載入。"""
+  return is_builtin(profile) or is_ollama(profile)
+
+
 class LLMClient:
 
   def __init__(self, profile: dict):
-    self.kind = profile.get("kind", "openai")
+    self.kind = "ollama" if is_ollama(profile) else profile.get("kind", "openai")
     self.model = profile.get("model", "").strip()
     self.extra = dict(profile.get("extra") or {})
     self.api_key = decrypt_key(profile.get("api_key", ""))
@@ -73,7 +93,13 @@ class LLMClient:
         url = url[: -len(suffix)]
     if self.kind == "anthropic" and url and not url.endswith("/v1"):
       url += "/v1"
+    if self.kind == "ollama":
+      url = url.removesuffix("/v1")
     return url
+
+  @property
+  def _chat_path(self) -> str:
+    return {"anthropic": "/messages", "ollama": "/api/chat"}.get(self.kind, "/chat/completions")
 
   def cancel(self) -> None:
     self._cancelled = True
@@ -84,7 +110,7 @@ class LLMClient:
   # ----------------- 對外介面 -----------------
   def list_models(self) -> list:
     self._check_ready(need_model=False)
-    response = self._http("GET", "/models")
+    response = self._http("GET", "/v1/models" if self.kind == "ollama" else "/models")
     if response.status_code != 200:
       raise LLMError(_friendly_error(response.status_code, _error_detail(response)))
     try:
@@ -119,11 +145,18 @@ class LLMClient:
       wire.extend(self._encode_tool_round(turn, run_tool))
     return text
 
+  def pick_tools(self, system: str, text: str, tools: list) -> list:
+    """只問這句話該用哪些工具，回傳 [(名稱, 參數), ...]。"""
+    self._check_ready()
+    wire = [{"role": "user", "content": text}]
+    turn = self._complete(system, wire, 200, 0, tools, True, None)
+    return [(call["name"], _parse_args(call["args"])) for call in turn["calls"]]
+
   def warm_up(self, system: str, tools: list) -> None:
-    """讓內建大腦先載入並讀完固定的提示，之後第一句話才不用等。"""
+    """讓本機的模型先載入並讀完固定的提示，之後第一句話才不用等。"""
     wire = [{"role": "user", "content": "嗨"}]
     response = self._http(
-        "POST", "/chat/completions", self._build_payload(system, wire, 1, 0, tools, True)
+        "POST", self._chat_path, self._build_payload(system, wire, 1, 0, tools, True)
     )
     self._response = response
     try:
@@ -207,6 +240,10 @@ class LLMClient:
         ]
         if not allow_tools:
           payload["tool_choice"] = {"type": "none"}
+    elif self.kind == "ollama":
+      return self._ollama_payload(
+          system, wire, max_tokens, temperature, tools if allow_tools else None
+      )
     else:
       payload = {
           "model": self.model,
@@ -220,6 +257,35 @@ class LLMClient:
         if not allow_tools:
           payload["tool_choice"] = "none"
     payload.update(self.extra)
+    return payload
+
+  def _ollama_payload(self, system, wire, max_tokens, temperature, tools) -> dict:
+    messages = [{"role": "system", "content": system}] + wire
+    # 中文大約一個字一個 token，圖片另外估
+    size = max_tokens + len(json.dumps(tools or [], ensure_ascii=False)) // 3 + sum(
+        len(m.get("content") or "") + 1500 * len(m.get("images") or []) for m in messages
+    )
+    extra = dict(self.extra)
+    effort = extra.pop("reasoning_effort", None)
+    payload = {
+        "model": self.model,
+        "messages": messages,
+        "stream": True,
+        "keep_alive": OLLAMA_KEEP_ALIVE,
+        **extra,
+        "options": {
+            "num_ctx": next((c for c in OLLAMA_CONTEXTS if c >= size), OLLAMA_CONTEXTS[-1]),
+            "num_predict": max_tokens,
+            "temperature": temperature,
+            "top_p": 0.8,  # Ollama 的預設值比較寬，小模型容易混進外文
+            "top_k": 20,
+            **(extra.get("options") or {}),
+        },
+    }
+    if effort:
+      payload.setdefault("think", False if effort == "none" else effort)
+    if tools:
+      payload["tools"] = [{"type": "function", "function": t} for t in tools]
     return payload
 
   def _apply_quirks(self, payload: dict) -> dict:
@@ -269,21 +335,26 @@ class LLMClient:
       return turn
 
   def _request(self, payload: dict, on_text) -> dict:
-    path = "/messages" if self.kind == "anthropic" else "/chat/completions"
     self._limit = payload.get("max_tokens")
     for _ in range(5):
       body = self._apply_quirks(payload)
-      response = self._http("POST", path, body)
+      response = self._http("POST", self._chat_path, body)
       self._response = response
       try:
         if response.status_code == 200:
           if self.kind == "anthropic":
             return self._read_anthropic(response, on_text)
+          if self.kind == "ollama":
+            return self._read_ollama(response, on_text)
           return self._read_openai(response, on_text)
         detail = _error_detail(response)
         if response.status_code in (400, 422) and self._learn_quirk(detail, body):
           continue
         raise LLMError(_friendly_error(response.status_code, detail))
+      except LLMError as e:
+        if "repeat limit" not in str(e):
+          raise
+        # Ollama 發現模型一直重複同一個字就會中斷，重新寫一次通常就好了
       except (OSError, AttributeError, KeyError, TypeError, ValueError) as e:
         # cancel() 從另一個執行緒關閉連線時，讀取端會丟出各種例外
         if self._cancelled:
@@ -296,16 +367,19 @@ class LLMClient:
         response.close()
         if self._builtin:
           server.touch()
-    raise LLMError("這個模型不接受目前的參數設定")
+    raise LLMError("模型一直沒辦法好好回答，請再試一次或換一個模型")
 
   # ----------------- 解析串流 -----------------
   def _events(self, response):
     for raw in response.iter_lines(chunk_size=1):
       if self._cancelled:
         raise Cancelled()
-      if not raw.startswith(b"data:"):
+      if self.kind == "ollama":
+        data = raw.strip()  # 每行就是一個 JSON，沒有 data: 開頭
+      elif raw.startswith(b"data:"):
+        data = raw[5:].strip()
+      else:
         continue
-      data = raw[5:].strip()
       if data == b"[DONE]":
         return
       try:
@@ -358,6 +432,25 @@ class LLMClient:
         "blocks": None,
     }
 
+  def _read_ollama(self, response, on_text) -> dict:
+    text, calls, finish, received = "", [], None, False
+    for event in self._events(response):
+      received = True
+      message = event.get("message") or {}
+      if message.get("content"):
+        text += message["content"]
+        if on_text:
+          on_text(text)
+      for part in message.get("tool_calls") or []:
+        function = part.get("function") or {}
+        if function.get("name"):
+          arguments = json.dumps(function.get("arguments") or {}, ensure_ascii=False)
+          calls.append({"raw": part, "name": function["name"], "args": arguments})
+      finish = event.get("done_reason") or finish
+    if not received:
+      raise LLMError("Ollama 沒有回傳內容，請檢查 Base URL")
+    return {"text": text, "calls": calls, "truncated": finish == "length", "blocks": None}
+
   def _read_anthropic(self, response, on_text) -> dict:
     blocks, partial, stop, text = {}, {}, None, ""
     for event in self._events(response):
@@ -408,6 +501,12 @@ class LLMClient:
     content = message["content"]
     if isinstance(content, str):
       return {"role": message["role"], "content": content}
+    if self.kind == "ollama":
+      return {
+          "role": message["role"],
+          "content": "\n".join(p["text"] for p in content if p["type"] == "text"),
+          "images": [p["data"] for p in content if p["type"] == "image"],
+      }
     parts = []
     for part in content:
       if part["type"] == "text":
@@ -450,6 +549,15 @@ class LLMClient:
                   for call, result in results
               ],
           },
+      ]
+    if self.kind == "ollama":
+      return [{
+          "role": "assistant",
+          "content": turn["text"],
+          "tool_calls": [call["raw"] for call, _ in results],
+      }] + [
+          {"role": "tool", "tool_name": call["name"], "content": result}
+          for call, result in results
       ]
     assistant = {
         "role": "assistant",

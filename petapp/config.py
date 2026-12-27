@@ -40,7 +40,7 @@ BUILTIN_CHARACTER = "builtin-cat"  # 內建角色，沒有匯入任何模型時�
 CUSTOM_VOICE = "custom:"  # 聲音設定以此開頭時，代表使用匯入的音色
 # 聲音的調整值：音調（Hz）、語速（%）、少女感（%，把共鳴往上移，見 voice.brighten）
 TUNING = ("pitch", "rate", "tone")
-GIRL_TUNING = {"pitch": -8, "rate": 3, "tone": 16}  # 預設聲音「曉伊少女」
+GIRL_TUNING = {"pitch": -8, "rate": -9, "tone": 16}  # 預設聲音「曉伊少女」。少女感會讓聲音變快，用語速補回來
 PLAIN_TUNING = {"pitch": 10, "rate": 6, "tone": 0}  # 其他聲音
 VOICE_FIELDS = ("role", *TUNING)  # 每個角色各自的聲音設定
 

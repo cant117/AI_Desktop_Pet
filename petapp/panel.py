@@ -293,10 +293,13 @@ class ChatPage(Page):
 
   def _on_thinking(self, text):
     self._discard_pending()
-    self._pending = self._add("theirs", text)
+    if text:
+      self._pending = self._add("theirs", text)
 
   def _on_partial(self, text):
-    if self._pending:
+    if not self._pending:
+      self._pending = self._add("theirs", text)
+    else:
       self._pending.setText(text)
       self._fit(self._pending)
 

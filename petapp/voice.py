@@ -13,12 +13,13 @@ from PyQt6.QtCore import QThread, pyqtSignal
 import pygame
 import speech_recognition as sr
 
-from .text import SentenceSplitter, speakable
+from .text import SentenceSplitter, delivery, speakable
 from .tts import TTSError, download_sample, parallel_limit, synthesize
 
 MAX_SPOKEN = 220  # 太長的回覆念出來會很久，只念前面
 TOO_LONG = "後面有點長，我整理在聊天頁裡了。"
-TAIL_MS = 180  # 每句結尾保留的停頓
+TAIL_MS = 120  # 聲音結束後多播一點，尾音才不會被切掉
+LEAD_MS = 150  # 合成的聲音開頭本來就有的空白，算在兩句之間的停頓裡
 
 VOICES = {
     "zh-CN-XiaoyiNeural": "曉伊（少女音，預設）",
@@ -196,6 +197,7 @@ class SpeechPlayer(QThread):
       pygame.mixer.quit()
 
   def _play_line(self, line: Line) -> None:
+    resume_at = 0.0
     while clip := line.ready.get():
       while not line.cancelled and not clip.done.wait(0.05):
         pass
@@ -206,21 +208,29 @@ class SpeechPlayer(QThread):
       if clip.error:
         self.failed.emit(clip.error)
         return
+      # 等下一句合成的時間也算在停頓裡，網路慢的時候才不會停太久
+      while not line.cancelled and time.monotonic() < resume_at:
+        self.msleep(20)
+      if line.cancelled:
+        return
       self._play(clip.audio, line, clip.tone)
+      resume_at = time.monotonic() + (delivery(clip.item)[2] - TAIL_MS - LEAD_MS) / 1000
 
   def _make(self, text: str, voice: dict, fallback: bool):
     """回傳 (聲音, 警告, 少女感)，在背景執行緒執行。"""
     warning = ""
     custom = voice.get("custom")
+    faster, higher, _ = delivery(text)
+    rate, pitch = voice["rate"] + faster, voice["pitch"] + higher
     if custom:
       service = custom["service"]
-      key = (service["id"], service["model"], custom["voice"], voice["rate"], text)
+      key = (service["id"], service["model"], custom["voice"], rate, text)
       with self._lock:
         if key in self._cache:
           self._cache.move_to_end(key)
           return self._cache[key], "", 0
       try:
-        audio = synthesize(service, custom["voice"], text, voice["rate"])
+        audio = synthesize(service, custom["voice"], text, rate)
       except TTSError as e:
         if not fallback:
           raise
@@ -233,7 +243,7 @@ class SpeechPlayer(QThread):
             self._cache.popitem(last=False)
         return audio, "", 0
     stream = edge_tts.Communicate(
-        text, voice["role"], pitch=f"{voice['pitch']:+d}Hz", rate=f"{voice['rate']:+d}%"
+        text, voice["role"], pitch=f"{pitch:+d}Hz", rate=f"{rate:+d}%"
     ).stream_sync()
     audio = b"".join(chunk["data"] for chunk in stream if chunk["type"] == "audio")
     return audio, warning, voice["tone"]

@@ -467,7 +467,7 @@
     huff: { a: -10, k: 0.84, h: 4, hand: 'fist', sway: [4, 5, 3], both: true, turns: true, time: 2600 },
     offer: { a: 131, k: 0.76, h: -24, hand: 'open', flat: 0.88, sway: [5, 7, 0.7], both: true, time: 2600 },
   };
-  const LETTER_MS = 190, MOST_LINES = 6; // 唸一個字大約多久；很長的回覆只配合前幾句
+  const LETTER_MS = 190, LINE_GAP_MS = 450, MOST_LINES = 6; // 唸一個字大約多久；很長的回覆只配合前幾句
   const MOOD_GESTURE = { shy: 'cheek', happy: 'cheer', angry: 'huff', sad: 'fold', shock: 'startle' };
   // 依回覆裡的字挑動作，由上往下找第一個符合的
   const WORDS = [
@@ -511,11 +511,11 @@
     const lines = (text.match(/[^。！？!?…～\n]+[。！？!?…～\n]*/g) || [text]).slice(0, MOST_LINES);
     const times = lines.map((line) => Math.max(1500, line.length * LETTER_MS));
     const play = (i) => {
-      perform(chooseGesture(lines[i], feeling), times[i] + 350);
-      if (i + 1 < lines.length) nextLine = setTimeout(play, times[i] + 180, i + 1);
+      perform(chooseGesture(lines[i], feeling), times[i] + LINE_GAP_MS + 170);
+      if (i + 1 < lines.length) nextLine = setTimeout(play, times[i] + LINE_GAP_MS, i + 1);
     };
     play(0);
-    return times.reduce((sum, time) => sum + time + 180, 0);
+    return times.reduce((sum, time) => sum + time + LINE_GAP_MS, 0);
   }
 
   function moveArms(now, dt) {
@@ -889,6 +889,10 @@
       perform(MOOD_GESTURE[feeling], time);
     },
     act,
+    ponder(on) {
+      clearTimeout(nextLine);
+      perform(on ? 'think' : null, on ? 60000 : 0);
+    },
     setFps(fps) { interval = 1000 / fps; },
     set mouth(reader) { getMouth = reader; },
   };

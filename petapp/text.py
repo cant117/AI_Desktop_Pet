@@ -18,9 +18,10 @@ MOOD_INSTRUCTION = (
     + "。標記只用來控制表情，不要解釋它。"
 )
 
-_MOOD_TAG = re.compile(r"[\[【](" + "|".join(MOODS) + r")[\]】]")
+_MOOD_TAG = re.compile(r"[\[【（](" + "|".join(MOODS) + r")[\]】）]")  # 小模型有時會寫成（開心）
+_UNKNOWN_TAG = re.compile(r"\[[\u4e00-\u9fff]{2,4}\]")  # 模型自己發明的標記，例如 [鼓勵]
 _THINK = re.compile(r"<think>[\s\S]*?(?:</think>|$)")
-_PARTIAL_TAG = re.compile(r"(?:[\[【][^\[\]【】]{0,2}|<[a-z]{0,5})$")
+_PARTIAL_TAG = re.compile(r"(?:\\|[\[【][^\[\]【】]{0,3}\\?|<[a-z]{0,5})$")
 
 
 def _is_simplified(char: str) -> bool:
@@ -29,6 +30,9 @@ def _is_simplified(char: str) -> bool:
 
 def to_traditional(text: str) -> str:
   """小模型偶爾會混進幾個簡體字，換回繁體。日文，或整段都是簡體（多半是主人要求的）則不動。"""
+  # 這兩個字繁體也有，只在確定用錯的詞裡換
+  text = re.sub(r"(?<=[什怎這那多])么", "麼", text)
+  text = re.sub(r"(?<=[鐘天年月之以然今最隨])后", "後", text)
   found = {char for char in text if _is_simplified(char)}
   if not found or re.search(r"[\u3040-\u30ff]", text):
     return text
@@ -46,9 +50,9 @@ def to_traditional(text: str) -> str:
 
 def clean_reply(raw: str, streaming: bool = False):
   """回傳 (顯示文字, 情緒代碼)。串流中會先藏起還沒收完的標記。"""
-  text = _THINK.sub("", raw)
+  text = re.sub(r"\\([\[\]])", r"\1", _THINK.sub("", raw))  # 有時會寫成 \[開心\]
   tags = _MOOD_TAG.findall(text)
-  text = _MOOD_TAG.sub("", text)
+  text = _UNKNOWN_TAG.sub("", _MOOD_TAG.sub("", text))
   if streaming:
     text = _PARTIAL_TAG.sub("", text)
   return to_traditional(text.strip()), MOODS[tags[-1]] if tags else ""
@@ -59,14 +63,40 @@ def with_mood(text: str, mood: str) -> str:
   return f"{text}[{next(name for name, code in MOODS.items() if code == mood)}]"
 
 
+_OPENING = re.compile(r"^(?:[欸诶誒嗯啊哇嗚哦喔唔呀]+[？！?!…～、，。\s]+)+")
+
+
+def for_history(text: str) -> str:
+  """放進對話紀錄的版本：拿掉（動作描寫）和開頭的「欸？」。留著的話，小模型會每次都照抄。"""
+  text = re.sub(r"（[^（）]*）\s*", "", text).strip() or text
+  return _OPENING.sub("", text) or text
+
+
 def speakable(text: str) -> str:
   text = re.sub(r"```[\s\S]*?```", "", text)
   text = re.sub(r"https?://\S+", "", text)
   text = re.sub(r"（.*?）|\(.*?\)|\[.*?\]|\*[^*]*\*", "", text)
   # 表情符號與裝飾符號唸出來會很怪
   text = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D#*_`]", "", text)
-  text = text.strip()
+  text = re.sub(r"～+(?=\w)", "～，", text.strip())  # 只有波浪號時，語音幾乎不會停
   return text if re.search(r"\w", text) else ""
+
+
+# 句尾 -> (語速 %, 音調 Hz, 念完停多久毫秒)。每句稍有不同，才不像念稿
+_DELIVERY = {
+    "…": (-8, -3, 850),
+    "～": (-3, 2, 650),
+    "？": (-2, 3, 700),
+    "！": (3, 4, 600),
+    "。": (0, 0, 700),
+}
+
+
+def delivery(sentence: str) -> tuple:
+  """依句尾決定怎麼念。"""
+  end = sentence.rstrip(" 」』”’）)\n")[-1:]
+  end = {"?": "？", "!": "！", ".": "。"}.get(end, end)
+  return _DELIVERY.get(end, (0, 0, 450))
 
 
 # 中文標點後面就能斷句；英文標點要看後面，避免切開 3.5 或網址
