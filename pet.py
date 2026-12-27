@@ -1,4 +1,4 @@
-"""AI 桌寵執行入口。
+"""曉妤日記執行入口。
 
 執行：python pet.py
 """
@@ -12,25 +12,28 @@ from PyQt6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
 from PyQt6.QtCore import QLockFile, QTimer
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
+from petapp import APP_NAME
 from petapp.brain import Brain
 from petapp.config import Config
 from petapp.panel import ControlPanel
 from petapp.pet_window import PetWindow
-from petapp.system import GlobalHotkey
+from petapp.system import GlobalHotkey, refresh_autostart
 
 
 def main() -> int:
   # 模型貼圖是本機檔案，WebGL 需要這個參數才能讀取
   app = QApplication(sys.argv + ["--allow-file-access-from-files"])
-  app.setApplicationName("AI 桌寵")
+  app.setApplicationName(APP_NAME)
   app.setStyle("Fusion")
   app.setQuitOnLastWindowClosed(False)
 
   lock = QLockFile(os.path.join(tempfile.gettempdir(), "ai_pet.lock"))
   if not lock.tryLock(100):
-    QMessageBox.information(None, "AI 桌寵", "桌寵已經在執行了，請看看桌面或系統匣。")
+    QMessageBox.information(None, APP_NAME, "已經在執行了，請看看桌面或系統匣。")
     return 0
 
+  if getattr(sys, "frozen", False):
+    refresh_autostart()
   config = Config()
   brain = Brain(config)
   pet = PetWindow(brain)

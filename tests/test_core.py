@@ -861,10 +861,16 @@ class LocalTest(unittest.TestCase):
       try:
         system.set_autostart(True)
         self.assertTrue(system.autostart_enabled())
+        with mock.patch.object(system, "autostart_command", return_value='"C:\\new\\pet.exe"'):
+          self.assertFalse(system.autostart_enabled())
+          system.refresh_autostart()  # 換了位置，改指向新的
+          self.assertTrue(system.autostart_enabled())
       finally:
         system.set_autostart(False)
       self.assertFalse(system.autostart_enabled())
       system.set_autostart(False)  # 重複關閉不能出錯
+      system.refresh_autostart()  # 本來沒開的不會被打開
+      self.assertFalse(system.autostart_enabled())
 
   def test_attachments(self):
     def write(name, content):

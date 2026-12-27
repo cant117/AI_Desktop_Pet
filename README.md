@@ -1,14 +1,15 @@
-# AI 桌寵
+# 曉妤日記
 
-住在 Windows 桌面上、陪著你的 AI 角色。會聊天、記得你說過的事、把你的事放在心上，也有自己的小日子，還能換成你自己的 Live2D 角色和聲音。
+住在 Windows 桌面上、陪著你的 AI 角色，原名「AI 桌寵」。預設角色是貓娘曉妤，也能換成你自己的角色和人設。會聊天、記得你說過的事、把你的事放在心上，每天寫日記，也有自己的小日子。
 
 ![內建角色的表情](docs/expressions.png)
 
 ## 下載
 
-到 [Releases](https://github.com/cant117/AI_Desktop_Pet/releases/latest) 下載 `AI_Desktop_Pet.zip`，解壓縮後執行 `AI_Desktop_Pet.exe`，不需要安裝 Python。
+到 [Releases](https://github.com/cant117/AI_Desktop_Pet/releases/latest) 下載 `Xiaoyu_Diary.zip`，解壓縮後執行 `曉妤日記.exe`，不需要安裝 Python。
 
 - 需要 64 位元的 Windows 10 或 11
+- 從舊版「AI 桌寵」更新：先結束舊的，解壓縮到新的位置就好，設定、記憶和日記會自動接上，舊的程式資料夾可以刪除
 - 聊天可以用內建大腦（免費、免註冊），也可以用自己的 AI 服務金鑰或 Ollama
 - Windows 可能會顯示「已保護您的電腦」，因為程式沒有數位簽章
 

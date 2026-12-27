@@ -45,7 +45,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from . import companion, local_ai, stories, tts
+from . import APP_NAME, companion, local_ai, stories, tts
 from .ambience import SOUNDS
 from .brain import Brain
 from .config import (
@@ -891,7 +891,7 @@ class WelcomeDialog(QDialog):
 
   def __init__(self, parent=None):
     super().__init__(parent, objectName="panel")
-    self.setWindowTitle("歡迎使用 AI 桌寵")
+    self.setWindowTitle(f"歡迎使用{APP_NAME}")
     self.setStyleSheet(PANEL_STYLE)
     self.setFixedWidth(500)
     self.choice = ""
@@ -2680,7 +2680,7 @@ class ControlPanel(QWidget):
   def __init__(self, brain: Brain, reset_position, apply_hotkey):
     super().__init__(objectName="panel")
     self.brain = brain
-    self.setWindowTitle("AI 桌寵控制面板")
+    self.setWindowTitle(f"{APP_NAME}　控制面板")
     self.setStyleSheet(PANEL_STYLE)
     self.resize(880, 660)
     self.setMinimumSize(760, 520)

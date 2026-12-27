@@ -120,6 +120,17 @@ def autostart_enabled() -> bool:
     return False
 
 
+def refresh_autostart() -> None:
+  """程式換了位置或檔名時，讓已經開啟的開機啟動指向現在這一份。"""
+  try:
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+      winreg.QueryValueEx(key, RUN_NAME)
+  except OSError:
+    return  # 沒有開啟，就維持關閉
+  if not autostart_enabled():
+    set_autostart(True)
+
+
 def set_autostart(enabled: bool) -> None:
   with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
     if enabled:

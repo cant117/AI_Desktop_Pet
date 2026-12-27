@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from . import APP_NAME
 from .ambience import SOUNDS
 from .brain import Brain
 from .companion import HELP
@@ -66,7 +67,7 @@ class PetWindow(QWidget):
     self._dragging = False
     self._last_focus = None
 
-    self.setWindowTitle("AI 桌寵")
+    self.setWindowTitle(APP_NAME)
     self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
     self.setAcceptDrops(True)
     self.setStyleSheet(PET_STYLE)
@@ -174,7 +175,7 @@ class PetWindow(QWidget):
     )
     QApplication.instance().setWindowIcon(icon)
     self.tray = QSystemTrayIcon(icon, self)
-    self.tray.setToolTip("AI 桌寵")
+    self.tray.setToolTip(APP_NAME)
     # 選單要每次重新產生，才能反映目前狀態
     self.tray_menu = QMenu()
     self.tray_menu.setStyleSheet(MENU_STYLE)
@@ -407,7 +408,7 @@ class PetWindow(QWidget):
   def _on_focus_alert(self, text: str):
     self.say(text)
     self._js("setMood('happy')")
-    self.tray.showMessage("AI 桌寵", text, QSystemTrayIcon.MessageIcon.Information)
+    self.tray.showMessage(self.brain.character_name, text, QSystemTrayIcon.MessageIcon.Information)
 
   def _on_sleep(self, sleeping: bool):
     self._js(f"setSleeping({json.dumps(sleeping)})")
@@ -418,7 +419,7 @@ class PetWindow(QWidget):
   def _on_reminder(self, text: str):
     self.say(f"⏰ 時間到了！\n{text}")
     self._js("setMood('happy')")
-    self.tray.showMessage("AI 桌寵提醒", text, QSystemTrayIcon.MessageIcon.Information)
+    self.tray.showMessage(f"{self.brain.character_name}的提醒", text, QSystemTrayIcon.MessageIcon.Information)
 
   # ----------------- 互動 -----------------
   def _act(self, action: str):

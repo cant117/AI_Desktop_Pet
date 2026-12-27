@@ -1,4 +1,4 @@
-"""把桌寵打包成可以分享的 zip。
+"""把曉妤日記打包成可以分享的 zip。
 
 執行前先安裝：python -m pip install pyinstaller
 執行：python build.py
@@ -14,7 +14,8 @@ import zipfile
 import PyInstaller.__main__
 
 ROOT = Path(__file__).resolve().parent
-NAME = "AI_Desktop_Pet"
+NAME = "曉妤日記"
+ZIP_NAME = "Xiaoyu_Diary.zip"  # GitHub 不接受中文的檔名
 # 用白名單而不是整個資料夾，之後多放了檔案也不會不小心被打包
 RESOURCES = [
     "web/index.html",
@@ -29,9 +30,12 @@ FORBIDDEN_NAMES = {
 }
 FORBIDDEN_TYPES = (".moc3", ".model3.json", ".exp3.json", ".motion3.json", ".wav")
 
-GUIDE = """AI 桌寵
+GUIDE = """曉妤日記
 
-1. 把整個資料夾解壓縮到你喜歡的位置，執行 AI_Desktop_Pet.exe。
+住在桌面上、陪著你的 AI 角色。預設是曉妤，也可以換成你自己的角色。
+
+1. 把整個資料夾解壓縮到你喜歡的位置，執行「曉妤日記.exe」。
+   從舊版「AI 桌寵」更新的話，先結束舊的，解壓縮到新的位置就好，設定和記憶會自動接上。舊的程式資料夾可以刪除。
 2. 第一次啟動會問你要怎麼聊天。選「下載內建大腦」最簡單，不用註冊也不用金鑰，下載約 2.8 GB。
    也可以貼上免費金鑰，或使用自己的 API、Ollama。
 3. 想換角色，到「Live2D 角色」匯入你有權使用的模型。匯入的模型需要網路才能顯示，內建角色不用。
@@ -83,7 +87,7 @@ def main() -> None:
     ]
     if bad:
       raise SystemExit(f"停止打包，發現不該分享的檔案：{[f.name for f in bad]}")
-    draft = Path(temp, f"{NAME}.zip")
+    draft = Path(temp, ZIP_NAME)
     with zipfile.ZipFile(draft, "w", zipfile.ZIP_DEFLATED) as archive:
       for f in files:
         archive.write(f, Path(NAME) / f.relative_to(app))
