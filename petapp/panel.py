@@ -337,6 +337,7 @@ class ChatPage(Page):
     metrics = label.fontMetrics()
     natural = max(metrics.horizontalAdvance(x) for x in label.text().split("\n")) + 38
     width = min(natural, max(260, int(self.scroll.viewport().width() * 0.76)))
+    label.setMinimumHeight(0)  # 先放掉原本的高度再量
     label.setFixedSize(width, label.heightForWidth(width))  # 高度也要算，否則長訊息會少一行
 
   def resizeEvent(self, event):

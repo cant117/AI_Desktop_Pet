@@ -65,6 +65,7 @@ class PetWindow(QWidget):
     self._model_data = None
     self._press_pos = None
     self._dragging = False
+    self._stand = None  # 他站的位置（底邊中點）。泡泡變高變矮都以這裡為準
     self._last_focus = None
 
     self.setWindowTitle(APP_NAME)
@@ -303,24 +304,42 @@ class PetWindow(QWidget):
       # 外接螢幕拔掉時，避免桌寵留在看不到的地方
       center = anchor + QPoint(self.width() // 2, -self.height() // 2)
       if QGuiApplication.screenAt(center):
-        self.move(anchor.x(), anchor.y() - self.height())
+        self._stand_at(anchor + QPoint(self.width() // 2, 0))
         return
-    self.move(self._default_position())
+    self._stand_at_default()
+
+  def _stand_at(self, point: QPoint):
+    self._stand = point
+    self._place()
+
+  def _stand_at_default(self):
+    corner = self._default_position()
+    self._stand_at(corner + QPoint(self.width() // 2, self.height()))
+
+  def _place(self):
+    """依站的位置擺放視窗。不能用視窗目前的位置推算，泡泡變高時視窗會先往下長。"""
+    if self._stand is None:
+      return
+    x, y = self._stand.x() - self.width() // 2, self._stand.y() - self.height()
+    if not self.bubble.isHidden():
+      screen = QGuiApplication.screenAt(self._stand - QPoint(0, self.web.height() // 2))
+      if screen:  # 站在螢幕最上面時先讓一點，才看得到字，說完會回到原位
+        y = max(y, screen.availableGeometry().top())
+    self.move(x, y)
 
   def reset_position(self):
     self.config["appearance"]["position"] = None
-    self.move(self._default_position())
+    self._stand_at_default()
     self.brain.save_soon()
 
   def _save_position(self):
-    self.config["appearance"]["position"] = [self.x(), self.y() + self.height()]
+    self.config["appearance"]["position"] = [self._stand.x() - self.width() // 2, self._stand.y()]
     self.brain.save_soon()
 
   def _relayout(self):
-    center, bottom = self.x() + self.width() // 2, self.y() + self.height()
     self.layout().activate()
     self.setFixedSize(self.layout().sizeHint())
-    self.move(center - self.width() // 2, bottom - self.height())
+    self._place()
 
   # ----------------- 泡泡 -----------------
   def say(self, text: str, error: bool = False, hold: bool = False):
@@ -338,6 +357,7 @@ class PetWindow(QWidget):
     metrics = self.bubble.fontMetrics()
     natural = max(metrics.horizontalAdvance(line) for line in text.split("\n")) + 38
     width = min(limit, natural)
+    self.bubble.setMinimumHeight(0)  # 先放掉上一句的高度，否則短句也會佔一大塊
     self.bubble.setFixedWidth(width)
     self.bubble.setFixedHeight(self.bubble.heightForWidth(width))
     self.bubble.show()
@@ -512,7 +532,7 @@ class PetWindow(QWidget):
   def mousePressEvent(self, event):
     if event.button() == Qt.MouseButton.LeftButton:
       self._press_pos = event.globalPosition().toPoint()
-      self._window_start = self.pos()
+      self._stand_start = QPoint(self.x() + self.width() // 2, self.y() + self.height())
       self._dragging = False
       self.input.clearFocus()
 
@@ -522,7 +542,7 @@ class PetWindow(QWidget):
     delta = event.globalPosition().toPoint() - self._press_pos
     if self._dragging or delta.manhattanLength() > DRAG_THRESHOLD:
       self._dragging = True
-      self.move(self._window_start + delta)
+      self._stand_at(self._stand_start + delta)
 
   def mouseReleaseEvent(self, event):
     if event.button() == Qt.MouseButton.RightButton:

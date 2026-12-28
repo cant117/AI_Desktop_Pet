@@ -17,10 +17,14 @@ import unittest
 from unittest import mock
 import zipfile
 
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # 測試時不要真的跳出視窗
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PIL import Image
-from PyQt6.QtCore import QCoreApplication
+from PyQt6.QtWebEngineWidgets import QWebEngineView  # noqa: F401  要在 QApplication 之前匯入
+from PyQt6 import sip
+from PyQt6.QtCore import QPoint
+from PyQt6.QtWidgets import QApplication
 import requests
 
 from petapp import llm, local_ai, system, tts, weather
@@ -49,6 +53,7 @@ from petapp.live2d import (
 from petapp.llm import Cancelled, LLMClient, LLMError, is_ollama
 from petapp import diary
 from petapp.memory import ReminderStore, check_changes, first_due, memory_prompt, merge_memory, parse_diary
+from petapp.pet_window import PetWindow
 from petapp.persona import DEFAULT_CARD, clean_card, doing, from_file, to_file
 from petapp.state import StateStore
 from petapp.text import (
@@ -1317,7 +1322,7 @@ class BrainTest(unittest.TestCase):
 
   @classmethod
   def setUpClass(cls):
-    cls.app = QCoreApplication.instance() or QCoreApplication([])
+    cls.app = QApplication.instance() or QApplication(["test"])  # 網頁元件需要程式名稱
 
   def setUp(self):
     self.temp = tempfile.TemporaryDirectory()
@@ -1383,6 +1388,32 @@ class BrainTest(unittest.TestCase):
     self.brain.config["chat_profile"] = ""  # 沒有設定 AI 也要看得到
     self.brain.send("我不想活了")
     self.assertEqual(shown, [companion.HELP])
+
+  def test_character_stays_put_while_talking(self):
+    window = PetWindow(self.brain)
+    window._stand_at(QPoint(400, 560))
+    window.show()
+
+    def feet():
+      self.app.processEvents()
+      return window.y() + window.height()
+
+    for text in ("主人歡迎回來" * 25, "嗯", "今天過得好嗎" * 12):
+      self.brain.thinking.emit("")  # 泡泡先消失再出現，以前就是這時候往下掉
+      for end in range(1, len(text) + 1, 7):
+        self.brain.partial.emit(text[:end])
+        self.assertEqual(feet(), 560)
+      self.brain.replied.emit(text, "")
+      self.assertEqual(feet(), 560)
+    self.brain.replied.emit("主人歡迎回來" * 25, "")
+    tall = window.bubble.height()
+    self.brain.replied.emit("嗯", "")
+    self.assertLess(window.bubble.height(), tall / 2)  # 短句不沿用上一句的高度
+    window._hide_bubble()
+    self.assertEqual(feet(), 560)
+    window.tray.hide()
+    window.close()
+    sip.delete(window)  # 網頁元件要在程式結束前刪掉，否則會當掉
 
   def test_letter_is_written_once(self):
     self.brain.bond.data["affinity"] = 44.5
