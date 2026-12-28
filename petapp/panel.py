@@ -836,6 +836,7 @@ class BrainCard(QWidget):
     model = self.models.currentData()
     if download:
       download.cancel()
+      local_ai.clear_download_request()  # 自己取消的，下次啟動就不要再自動下載
       self._show("正在停止...", "busy")
     elif local_ai.installed(model):
       self.brain.use_brain(model)
@@ -2763,13 +2764,18 @@ class ControlPanel(QWidget):
     self.open("api")
     page = self.pages["api"]
     if dialog.choice == "builtin":
-      model = local_ai.recommended()
-      if local_ai.installed(model):
-        self.brain.use_brain(model)
-      else:
-        page.brain_card.start_download(model)
+      self.start_brain()
     elif dialog.choice == "key":
       page.start_with_free_key()
+
+  def start_brain(self):
+    """改用內建大腦，還沒下載就開始下載並顯示進度。"""
+    self.open("api")
+    model = local_ai.recommended()
+    if local_ai.installed(model):
+      self.brain.use_brain(model)
+    else:
+      self.pages["api"].brain_card.start_download(model)
 
   def confirm_file(self, attachment):
     dialog = SendFileDialog(self.brain, attachment)

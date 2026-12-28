@@ -12,12 +12,12 @@ from PyQt6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
 from PyQt6.QtCore import QLockFile, QTimer
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
-from petapp import APP_NAME
+from petapp import APP_NAME, local_ai
 from petapp.brain import Brain
 from petapp.config import Config
 from petapp.panel import ControlPanel
 from petapp.pet_window import PetWindow
-from petapp.system import GlobalHotkey, refresh_autostart
+from petapp.system import GlobalHotkey, announce_running, refresh_autostart
 
 
 def main() -> int:
@@ -31,6 +31,7 @@ def main() -> int:
   if not lock.tryLock(100):
     QMessageBox.information(None, APP_NAME, "已經在執行了，請看看桌面或系統匣。")
     return 0
+  announce_running()
 
   if getattr(sys, "frozen", False):
     refresh_autostart()
@@ -50,7 +51,10 @@ def main() -> int:
   brain.setup_needed.connect(lambda: panel.open("api"))
   pet.show()
   if config.can_chat():
+    local_ai.clear_download_request()
     brain.warm_up()
+  elif local_ai.download_requested():
+    QTimer.singleShot(800, panel.start_brain)
   else:
     QTimer.singleShot(800, panel.welcome)
 

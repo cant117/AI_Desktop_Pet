@@ -1,6 +1,6 @@
-"""把曉妤日記打包成可以分享的 zip。
+"""把曉妤日記打包成可以分享的安裝檔與 zip。
 
-執行前先安裝：python -m pip install pyinstaller
+執行前先安裝：python -m pip install pyinstaller，以及 Inno Setup 6（winget install JRSoftware.InnoSetup）
 執行：python build.py
 只會放入程式本身與自己畫的素材，不含任何 Live2D 模型、金鑰、設定或記憶。
 """
@@ -8,14 +8,18 @@
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import zipfile
 
 import PyInstaller.__main__
 
+from petapp import VERSION
+
 ROOT = Path(__file__).resolve().parent
 NAME = "曉妤日記"
 ZIP_NAME = "Xiaoyu_Diary.zip"  # GitHub 不接受中文的檔名
+SETUP_NAME = "Xiaoyu_Diary_Setup.exe"
 # 用白名單而不是整個資料夾，之後多放了檔案也不會不小心被打包
 RESOURCES = [
     "web/index.html",
@@ -34,9 +38,11 @@ GUIDE = """曉妤日記
 
 住在桌面上、陪著你的 AI 角色。預設是曉妤，也可以換成你自己的角色。
 
-1. 把整個資料夾解壓縮到你喜歡的位置，執行「曉妤日記.exe」。
-   從舊版「AI 桌寵」更新的話，先結束舊的，解壓縮到新的位置就好，設定和記憶會自動接上。舊的程式資料夾可以刪除。
-2. 第一次啟動會問你要怎麼聊天。選「下載內建大腦」最簡單，不用註冊也不用金鑰，下載約 2.8 GB。
+1. 用安裝檔裝好的話，從開始功能表打開「曉妤日記」。用 ZIP 的話，解壓縮後執行「曉妤日記.exe」。
+   要更新時，先結束曉妤日記，再執行新的安裝檔就好，設定和記憶會自動接上。
+   以前用 ZIP 或舊版「AI 桌寵」的話，裝好後舊的程式資料夾可以刪除。
+2. 安裝時勾選「自動下載內建大腦」，打開後就會自己下載，好了就能聊天，不用註冊也不用金鑰。
+   沒有勾選的話，第一次啟動會問你要怎麼聊天，也可以在那時下載（約 3 GB）。
    也可以貼上免費金鑰，或使用自己的 API、Ollama。
 3. 想換角色，到「Live2D 角色」匯入你有權使用的模型。匯入的模型需要網路才能顯示，內建角色不用。
 4. 想換聲音，到「語音」按「匯入音色」。微軟音色免費，其他雲端配音需要自己的金鑰。
@@ -48,14 +54,24 @@ GUIDE = """曉妤日記
 Windows 可能會顯示「已保護您的電腦」，這是因為程式沒有購買數位簽章。
 設定、金鑰（已加密）、記憶和日記存在 %APPDATA%\\AI_Desktop_Pet，刪除該資料夾就會全部清除。
 內建大腦的檔案在 %LOCALAPPDATA%\\AI_Desktop_Pet，可以在「API 連線」按「刪除檔案」移除。
-移除程式前，請先關閉開機自動啟動。
+移除：用安裝檔裝的，到 Windows 設定的「已安裝的應用程式」移除，設定、記憶和日記會保留。
+用 ZIP 的，先關閉開機自動啟動，再刪除資料夾。
 
 本程式以 GPL v3 授權，條款見 LICENSE.txt，原始碼：
 https://github.com/cant117/Xiaoyu_Diary
 """
 
 
+def find_inno() -> str:
+  for base in (os.environ.get("LOCALAPPDATA", "") + r"\Programs", os.environ.get("ProgramFiles(x86)", "")):
+    path = Path(base, "Inno Setup 6", "ISCC.exe")
+    if path.is_file():
+      return str(path)
+  raise SystemExit("找不到 Inno Setup 6，請先安裝：winget install JRSoftware.InnoSetup")
+
+
 def main() -> None:
+  inno = find_inno()
   # OneDrive 會同步專案資料夾，所以在暫存區建置，只把成品放回來
   with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
     arguments = [
@@ -91,11 +107,15 @@ def main() -> None:
     with zipfile.ZipFile(draft, "w", zipfile.ZIP_DEFLATED) as archive:
       for f in files:
         archive.write(f, Path(NAME) / f.relative_to(app))
+    subprocess.run(
+        [inno, "/Qp", f"/DAppVersion={VERSION}", f"/DSource={app}", f"/O{temp}", str(ROOT / "installer/setup.iss")],
+        check=True,
+    )
     output = ROOT / "dist"
     output.mkdir(exist_ok=True)
-    shutil.copyfile(draft, output / draft.name)
-  size = (output / draft.name).stat().st_size / 1024 / 1024
-  print(f"完成：{output / draft.name}（{size:.0f} MB）")
+    for name in (ZIP_NAME, SETUP_NAME):
+      shutil.copyfile(Path(temp, name), output / name)
+      print(f"完成：{output / name}（{(output / name).stat().st_size / 1024 / 1024:.0f} MB）")
 
 
 if __name__ == "__main__":

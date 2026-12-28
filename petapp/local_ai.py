@@ -29,6 +29,8 @@ PROVIDER = "builtin"
 BRAIN_DIR = os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "AI_Desktop_Pet", "brain"
 )
+# 安裝時勾了「自動下載內建大腦」會留下這個記號，下載完或使用者取消才移除
+DOWNLOAD_FLAG = os.path.join(os.path.dirname(BRAIN_DIR), "download_brain")
 IDLE_SECONDS = 15 * 60  # 這麼久沒用就關掉模型，把記憶體還給電腦
 START_TIMEOUT = 180
 CHUNK = 1 << 20
@@ -95,6 +97,17 @@ def recommended() -> str:
   """電腦記憶體不大時，改推薦比較省的模型。"""
   total = psutil.virtual_memory().total / 2**30
   return "qwen3.5-4b" if total > 12 else "gemma-4-e2b"
+
+
+def download_requested() -> bool:
+  return os.path.isfile(DOWNLOAD_FLAG)
+
+
+def clear_download_request() -> None:
+  try:
+    os.remove(DOWNLOAD_FLAG)
+  except OSError:
+    pass
 
 
 # ----------------- 檔案 -----------------

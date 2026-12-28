@@ -12,6 +12,7 @@ from .config import PROJECT_DIR
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "AI_Desktop_Pet"
+MUTEX_NAME = "XiaoyuDiary_Running"  # 和 installer/setup.iss 的 AppMutex 相同
 WM_HOTKEY = 0x0312
 HOTKEY_ID = 0x4150
 MODIFIERS = {"ALT": 0x1, "CTRL": 0x2, "SHIFT": 0x4, "META": 0x8}
@@ -100,6 +101,11 @@ class GlobalHotkey(QAbstractNativeEventFilter):
         self._callback()
         return True, 0
     return False, 0
+
+
+def announce_running() -> None:
+  """讓安裝檔知道程式正在執行。程式結束時 Windows 會自動收回。"""
+  ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
 
 
 # ----------------- 開機自動啟動 -----------------

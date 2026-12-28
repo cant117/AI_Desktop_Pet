@@ -877,6 +877,25 @@ class LocalTest(unittest.TestCase):
       system.refresh_autostart()  # 本來沒開的不會被打開
       self.assertFalse(system.autostart_enabled())
 
+  def test_installer_matches_program(self):
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "installer", "setup.iss"), encoding="utf-8-sig") as f:
+      script = f.read()
+    self.assertIn(f"AppMutex={system.MUTEX_NAME}\n", script)
+    self.assertIn(f'#define DataName "{system.RUN_NAME}"', script)
+    folder, flag = os.path.split(local_ai.DOWNLOAD_FLAG)
+    self.assertEqual(os.path.basename(folder), system.RUN_NAME)
+    self.assertIn(f"DataDir + '\\{flag}'", script)
+
+  def test_download_request(self):
+    with mock.patch.object(local_ai, "DOWNLOAD_FLAG", self.path("download_brain")):
+      self.assertFalse(local_ai.download_requested())
+      local_ai.clear_download_request()  # 沒有記號也不能出錯
+      open(local_ai.DOWNLOAD_FLAG, "w").close()
+      self.assertTrue(local_ai.download_requested())
+      local_ai.clear_download_request()
+      self.assertFalse(local_ai.download_requested())
+
   def test_attachments(self):
     def write(name, content):
       with open(self.path(name), "wb") as f:
