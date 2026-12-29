@@ -21,7 +21,11 @@ class StateStore:
 
   def __init__(self, path: str = STATE_FILE):
     self.path = path
-    loaded = read_json(path, {})
+    loaded = read_json(path, None)
+    # 同步中或損壞的存檔可能暫時讀不到，不能用空白記憶覆蓋原檔。
+    self._unreadable = os.path.exists(path) and (
+        not isinstance(loaded, dict) or any(not isinstance(state, dict) for state in loaded.values())
+    )
     self._data = {
         folder: state
         for folder, state in (loaded if isinstance(loaded, dict) else {}).items()
@@ -34,6 +38,13 @@ class StateStore:
       state["memory"] = clean_memory(state.get("memory"))
     except ValueError:
       state["memory"] = {field: [] for field in DEFAULT_MEMORY}
+    stats = state.get("memory_stats")
+    current = {item for group in state["memory"].values() for item in group}
+    state["memory_stats"] = {
+        item: info for item, info in (stats if isinstance(stats, dict) else {}).items()
+        if item in current and isinstance(info, dict) and _is_day(info.get("day"))
+        and isinstance(info.get("count"), int) and info["count"] > 0
+    }
     if not isinstance(state.get("bond"), dict):
       state["bond"] = new_bond()
     journal = state.get("journal")
@@ -78,4 +89,6 @@ class StateStore:
     self._data.pop(folder, None)
 
   def save(self) -> None:
+    if self._unreadable:
+      raise OSError("原本的記憶檔無法完整讀取，已保留原檔並暫停寫入。請確認檔案完整後重新開啟程式。")
     write_json(self.path, self._data)

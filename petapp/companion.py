@@ -6,7 +6,7 @@
 from datetime import date, timedelta
 import re
 
-from .diary import day_label
+from .diary import day_label, statements
 
 # ----------------- 求助 -----------------
 HELP = (
@@ -42,9 +42,55 @@ def in_crisis(text: str) -> bool:
 
 
 # ----------------- 記掛的事 -----------------
-STAGES = ("", "before", "today", "after")  # 每件事最多提這三次
+STAGES = ("", "before", "today", "after", "done")
 FOLLOW_DAYS = 3
 _DAY = re.compile(r"(\d{1,2})\s*[月/]\s*(\d{1,2})(?!\d)")
+_EVENT = re.compile(r"面試|考試|期末考|期中考|報告|專題|比賽|手術|看診|演唱會|旅行|會議|簡報|搬家|作業")
+_RESULT = re.compile(r"取消了?|結束了?|完成了?|交了|交完|考完|面試完|通過了?|錄取了?|落榜|告一段落|沒過|順利結束")
+_UNCONFIRMED = re.compile(
+    r"還沒|尚未|沒[有]?取消|不會|不要|打算|準備|希望|可能|預計|即將|想要|等到|"
+    r"(?:要|想|會|應該|必須|得|才能|可以)(?:先|在今天|在明天)?(?:取消|完成|通過|交完|考完|結束)"
+)
+
+
+def _resolved(text: str) -> bool:
+  return bool(_RESULT.search(text) and not _UNCONFIRMED.search(text))
+
+
+def planned_event(part: str, today: date, notes: list) -> bool:
+  event = _EVENT.search(part)
+  if not event or _resolved(part) or re.search(r"不|沒|未定|可能|好像|假設|或是|聽說", part):
+    return False
+  if not re.search(r"要|預計|安排|有一場|參加", part):
+    return False
+  dates = set(_dates(part, today))
+  return any(day >= today for day in dates) and not any(
+      event[0] in note and dates.intersection(_dates(note, today)) for note in notes
+  )
+
+
+def settle_events(cares: dict, said: str, today: date) -> None:
+  """只結束明確對應的一件事，同名有多筆時不能猜。"""
+  for part, actor in statements(said):
+    if actor or not _resolved(part):
+      continue
+    kinds = set(_EVENT.findall(part))
+    if len(kinds) != 1:
+      continue
+    kind = kinds.pop()
+    dates = set(_dates(part, today))
+    matches = []
+    for note, stage in cares.items():
+      if stage == "done" or kind not in note:
+        continue
+      days = _dates(note, today)
+      if dates and not dates.intersection(days):
+        continue
+      if not dates and (not days or min(abs((d - today).days) for d in days) > 14):
+        continue
+      matches.append(note)
+    if len(matches) == 1:
+      cares[matches[0]] = "done"
 
 
 def _dates(text: str, today: date) -> list:
@@ -68,7 +114,7 @@ def track(cares: dict, notes: list, today: date) -> None:
     del cares[note]
   for note in notes:
     days = _dates(note, today)
-    if note not in cares and "生日" not in note and days and max(days) >= today:
+    if note not in cares and "生日" not in note and not _resolved(note) and days and max(days) >= today:
       cares[note] = ""
 
 

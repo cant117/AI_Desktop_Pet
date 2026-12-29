@@ -52,7 +52,7 @@ from petapp.live2d import (
 )
 from petapp.llm import Cancelled, LLMClient, LLMError, is_ollama
 from petapp import diary
-from petapp.memory import ReminderStore, check_changes, first_due, memory_prompt, merge_memory, parse_diary
+from petapp.memory import ReminderStore, check_changes, first_due, memory_prompt, merge_memory, parse_diary, select_memory
 from petapp.pet_window import PetWindow
 from petapp.persona import DEFAULT_CARD, clean_card, doing, from_file, to_file
 from petapp.state import StateStore
@@ -633,7 +633,8 @@ class LocalTest(unittest.TestCase):
     self.assertEqual(merge_memory(merged, add, []), merged)  # 不重複
     many = merge_memory(merged, {"notes": [f"計畫{i}" for i in range(20)]}, [])
     self.assertEqual(many["notes"][-1], "計畫19")
-    self.assertEqual(len(many["notes"]), 6)
+    self.assertEqual(len(many["notes"]), 20)  # 只限制提示詞，不刪除原始記憶
+    self.assertEqual(len(select_memory(many, date.today())["notes"]), 6)
     broken = '{"diary": "他說\\"好\\"", "add": {"profile": ["a" "b"]}}'
     self.assertEqual(parse_diary(broken), ('他說"好"', {k: [] for k in merged}, []))
     for bad in ('{"diary": ""}', "沒有 JSON", '{"diary": ["x"]}'):
@@ -653,7 +654,7 @@ class LocalTest(unittest.TestCase):
     text, add, remove = check_changes(turns, day, "明天要交報告", add, ["愛喝咖啡", "養了一隻貓"])
     self.assertEqual(text, "明天（12月26日）要交報告")
     self.assertEqual(add["profile"], ["生日：三月八號"])
-    self.assertEqual(add["habits"], ["改喝奶茶"])
+    self.assertCountEqual(add["habits"], ["改喝奶茶", "不喝咖啡了"])
     self.assertEqual(add["notes"], ["明天（12月26日）要交報告"])
     self.assertEqual(remove, ["愛喝咖啡"])
     self.assertEqual(check_changes(turns[:1], day, "x", {}, ["愛喝咖啡"])[2], [])
@@ -725,7 +726,9 @@ class LocalTest(unittest.TestCase):
     self.assertNotIn("布丁", diary.recent(journal, today))
     for i in range(400):
       diary.add_entry(journal, "2026-12-26", "21:00", f"第{i}段" + "字" * 20)
-    self.assertLessEqual(len(journal["2026-12-26"]), diary.DAY_CHARS + 400)
+    self.assertEqual(len(journal["2026-12-26"].splitlines()), 400)
+    self.assertIn("第0段", journal["2026-12-26"])
+    self.assertLess(len(diary.recent(journal, today)), diary.RECENT_CHARS + 80)
     self.assertTrue(journal["2026-12-26"].endswith("第399段" + "字" * 20))
     self.assertLess(len(diary.recall(journal, "今天聊了什麼", today)), 900)
 
@@ -1379,6 +1382,115 @@ class BrainTest(unittest.TestCase):
     self.assertEqual(len(self.asked), 1)
     self.brain.check_presence()
     self.assertEqual(len(self.asked), 1)  # 說過就等下一次
+
+  def test_memory_connects_turns_and_forgets(self):
+    brain = self.brain
+    brain.config["history_turns"] = 1
+    brain._remember("我在用 Blender 做貓咪模型", "我以為是機器人")
+    brain._remember("今天要買晚餐", "好")
+    brain.send("之前的作品呢？")
+    prompt, extra = self.asked[-1]
+    self.assertIn("Blender", prompt)
+    self.assertNotIn("機器人", prompt)
+    self.assertEqual(extra["remember"], "之前的作品呢？")
+    brain.clear_history()
+    brain.send("之前的作品呢？")
+    self.assertNotIn("Blender", self.asked[-1][0])
+
+  def test_diary_updates_are_isolated_and_clearable(self):
+    brain = self.brain
+    brain.set_memory({"profile": ["生日是5月3日"], "habits": ["喜歡喝咖啡"], "games": [], "notes": []})
+    brain._remember("我現在戒咖啡了，改喝奶茶", "好")
+    today = diary.logical_day(datetime.now())
+    turns, state, folder = list(brain.state["pending"]), brain.state, brain.folder
+    brain.select_character("other")
+    brain._on_diary(state, turns, today.isoformat(), "主人改喝奶茶", {"habits": ["改喝奶茶"]}, [])
+    self.assertFalse(brain.state["memory_stats"])
+    self.assertNotIn("奶茶", brain._system_prompt())
+    brain.select_character(folder)
+    self.assertNotIn("喜歡喝咖啡", brain.memory["habits"])
+    self.assertIn("改喝奶茶", brain.memory["habits"])
+    self.assertIn("生日是5月3日", brain.memory["profile"])
+    self.assertEqual(brain.state["memory_stats"]["改喝奶茶"]["count"], 1)
+    brain._remember("我喜歡草莓", "好")
+    late = list(brain.state["pending"])
+    brain.forget_all()
+    brain._on_diary(state, late, today.isoformat(), "主人喜歡草莓", {"habits": ["喜歡草莓"]}, [])
+    self.assertFalse(state["memory_stats"] or brain.journal or any(brain.memory.values()))
+
+  def test_event_resolution_during_chat(self):
+    brain = self.brain
+    today = diary.logical_day(datetime.now())
+    note = f"{diary.day_label(today)}要面試"
+    brain.set_memory({**brain.memory, "notes": [note]})
+    brain._remember("我的面試結束了", "好")
+    self.assertEqual(brain._due_cares(), [])
+    self.assertNotIn(note, brain._system_prompt())
+    brain._cared([(note, "today")])
+    self.assertEqual(brain.state["cares"][note], "done")
+    self.assertIn(note, brain.memory["notes"])
+
+  def test_no_saved_summary_with_diary_disabled(self):
+    brain = self.brain
+    brain.config["diary_enabled"] = False
+    brain._remember("我喜歡布丁", "好")
+    self.assertFalse(brain.state["pending"])
+    brain.history.clear()
+    brain.send("剛才呢")
+    self.assertNotIn("布丁", self.asked[-1][0])
+
+  def test_diary_batches_keep_unsummarized_turns(self):
+    brain = self.brain
+    for i in range(14):
+      brain._remember(f"對話{i}", "收到")
+    turns = list(brain.state["pending"])
+    with mock.patch.object(brain, "launch"):
+      brain.write_diary()
+      worker = brain._diary_worker
+      self.assertNotIn("對話10", worker._prompt)
+      worker.written.emit("整理前十輪", {}, [])
+      worker.finished.emit()
+      self.assertEqual(brain.state["pending"], turns[10:])
+
+  def test_clear_both_chat_windows(self):
+    from petapp.panel import ChatPage, ChatWindow
+    brain = self.brain
+    main = ChatPage(brain)
+    pop = ChatWindow(brain)
+    try:
+      brain.user_said.emit("這是測試訊息")
+      brain.replied.emit("聽到了", "happy")
+      self.assertGreater(pop.page.rows.count(), 2)
+      main._clear()
+      self.assertEqual(pop.page.rows.count(), 2)
+      self.assertEqual(main.rows.count(), 2)
+      brain.user_said.emit("另一則測試")
+      brain.forget_all()
+      self.assertEqual(main.rows.count(), 2)
+      self.assertEqual(pop.page.rows.count(), 2)
+    finally:
+      sip.delete(main)
+      sip.delete(pop)
+
+  def test_pending_memory_edit_survives_switch_and_diary(self):
+    from petapp.panel import MemoryPage
+    brain = self.brain
+    page = MemoryPage(brain)
+    try:
+      folder = brain.folder
+      page._edits["profile"].setPlainText("我叫小宇")
+      brain.select_character("other")
+      self.assertFalse(brain.memory["profile"])
+      brain.select_character(folder)
+      self.assertEqual(brain.memory["profile"], ["我叫小宇"])
+      page._edits["games"].setPlainText("玩拼圖")
+      brain._remember("我喜歡紅茶", "好")
+      brain._on_diary(brain.state, list(brain.state["pending"]), date.today().isoformat(), "喝茶", {}, [])
+      page.flush()
+      self.assertIn("喜歡紅茶", brain.memory["habits"])
+      self.assertIn("玩拼圖", brain.memory["games"])
+    finally:
+      sip.delete(page)
 
   def test_topics_care_about_the_user_first(self):
     today = diary.logical_day(datetime.now())

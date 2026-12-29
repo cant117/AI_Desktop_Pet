@@ -6,22 +6,21 @@ import re
 import threading
 import uuid
 
+from .companion import parse_birthday, planned_event
 from .config import REMINDER_FILE, read_json, write_json
-from .diary import day_label, is_event, is_grounded, is_over, pin_dates, transcript
+from .diary import (
+    asks_fact, day_label, is_event, is_grounded, is_over, pin_dates, query_words, statements, transcript,
+    verified_entry,
+)
 
-MEMORY_FIELDS = {  # 欄位 -> (名稱, 自動整理時最多保留幾項)
+MEMORY_FIELDS = {  # 欄位 -> (名稱, 每次最多提供幾項給模型)，不限制儲存筆數
     "profile": ("重要的事", 15),
     "habits": ("習慣與偏好", 15),
     "games": ("常玩遊戲與活動", 10),
     "notes": ("近期備忘與心情", 6),
 }
 
-DEFAULT_MEMORY = {
-    "profile": [],
-    "habits": ["喜歡摸小貓的頭", "偶爾熬夜摸魚"],
-    "games": [],
-    "notes": ["主人目前還沒有告訴我更多秘密喵~"],
-}
+DEFAULT_MEMORY = {field: [] for field in MEMORY_FIELDS}
 
 
 def clean_memory(data) -> dict:
@@ -36,11 +35,66 @@ def clean_memory(data) -> dict:
   return result
 
 
-def memory_prompt(data: dict, today: date = None) -> str:
+_IMPORTANT = re.compile(r"生日|名字|叫我|姓名|過敏|家人|寵物|禁忌|務必|一定要記")
+_MOOD = re.compile(r"緊張|擔心|難過|開心|焦慮|失落|沮喪|壓力|煩惱|心情|好累|好轉|好多了|放心了")
+
+
+def select_memory(data: dict, today: date, query="", stats=None, cares=None) -> dict:
+  """儲存和提示分開，相關性優先，反覆確認、近期和重要資訊加權。"""
+  stats, cares = stats or {}, cares or {}
+  wanted = {w for w, weight in query_words(query).items() if weight >= 0.5}
+  selected = {}
+  for field, (_, limit) in MEMORY_FIELDS.items():
+    ranked = []
+    for index, item in enumerate(data.get(field, [])):
+      info = stats.get(item, {})
+      last = date.fromisoformat(info["day"]) if info else None
+      age = max(0, (today - last).days) if last else None
+      lowered = item.lower()
+      hits = sum(word in lowered for word in wanted)
+      score = hits * 20 + 5 * bool(_IMPORTANT.search(item)) + min(4, info.get("count", 0))
+      if age is not None:
+        score += 3 / (1 + age / 7)
+      if field == "notes":
+        if cares.get(item) == "done":
+          continue
+        if age is not None and age > 3 and _MOOD.search(item) and item not in cares:
+          continue
+        if is_over(item, today):
+          score -= 8
+          if age is not None and age > 7 and not hits:
+            continue
+        elif item in cares:
+          score += 4
+      ranked.append((score, index, item))
+    remaining = {"profile": 380, "habits": 300, "games": 200, "notes": 260}[field]
+    selected[field] = []
+    for _, _, item in sorted(ranked, reverse=True):
+      if len(selected[field]) >= limit:
+        break
+      if len(item) <= remaining:
+        selected[field].append(item)
+        remaining -= len(item)
+  return selected
+
+
+def memory_prompt(data: dict, today: date = None, query="", stats=None, cares=None) -> str:
+  data = select_memory(data, today or date.today(), query, stats, cares)
+  if asks_fact(query):
+    words = [w for w, weight in query_words(query).items() if weight >= 0.5]
+    related = {k: [s for s in group if any(w in s.lower() for w in words)] for k, group in data.items()}
+    if any(related.values()):
+      data = related
   if today:
-    data = {**data, "notes": [
-        f"{note}（已經過了）" if is_over(note, today) else note for note in data.get("notes", [])
-    ]}
+    notes = []
+    for note in data["notes"]:
+      if is_over(note, today):
+        notes.append(f"{note}（已經過了）")
+      elif stats and note in stats and _MOOD.search(note):
+        notes.append(f"{day_label(date.fromisoformat(stats[note]['day']))}當時：{note}")
+      else:
+        notes.append(note)
+    data["notes"] = notes
 
   def join(field, separator, fallback):
     return separator.join(data.get(field, [])) or fallback
@@ -51,13 +105,15 @@ def memory_prompt(data: dict, today: date = None) -> str:
       f"- 主人的習慣偏好：{join('habits', '、', '尚不明確')}\n"
       f"- 常玩遊戲與活動：{join('games', '、', '尚無常玩遊戲記錄')}\n"
       f"- 近期互動與心情備忘：{join('notes', '；', '暫無特殊備忘')}\n"
-      "（提示：在合適的聊天時機，自然融入你對主人的這些長期記憶，顯得你一直默默在關注主人。）"
+      "（與話題有關才提起。以主人最新的更正為準，舊日記只代表當時。心情可能已變，"
+      "主人傾訴時先聽他說，沒有把握就詢問，別把朋友或你自己的事當成主人的。）"
   )
 
 
 def diary_prompt(name: str, persona: str, memory: dict, turns: list, day: date) -> tuple:
   """回傳 (系統提示, 訊息)，請角色把這段對話寫成日記並更新印象。"""
   weekday = "一二三四五六日"[day.weekday()]
+  memory = select_memory(memory, day, " ".join(s for _, s, _ in turns if not is_event(s)))
   return (
       f"你是「{name}」，正在寫自己的日記。你的個性：\n{persona[:600]}\n\n只輸出 JSON，不要輸出其他文字。",
       f"今天是 {day_label(day)}（星期{weekday}）。\n\n"
@@ -66,10 +122,11 @@ def diary_prompt(name: str, persona: str, memory: dict, turns: list, day: date) 
       "請整理成 JSON：\n"
       "diary：用「我」的口吻寫 1～4 句日記，稱呼對方「主人」，代稱用「他」。主人說的具體內容都要寫清楚，"
       "例如名字、日期、地點、數字、作品和心情，日期照括號裡的寫。只寫真的發生過的事，"
-      "你自己說的話可能有錯，不要當成主人的事。\n"
+      "每件事各寫一句，不加推測、建議或未提到的情緒。你自己說的話可能有錯，不要當成主人的事。\n"
       "add：主人親口說的新資訊，每項一句短句，只放以後還用得到的，沒有就留空。"
       "profile 放名字、生日、家人、寵物、工作或學校；habits 放喜歡、討厭和習慣；"
-      "games 放常玩的遊戲和活動；notes 放近期的計畫和煩惱。\n"
+      "games 放常玩的遊戲和活動；notes 放近期的計畫、心情和原因。保留原本的主詞、否定和數字，"
+      "提問、假設及轉述都不算主人的偏好。\n"
       "remove：目前記得的事裡，被主人更正而不再正確的項目，原文照抄，沒有就留空。\n"
       '格式：{"diary": "", "add": {"profile": [], "habits": [], "games": [], "notes": []}, "remove": []}',
   )
@@ -110,40 +167,104 @@ def _flat(items) -> list:
   return []
 
 
-_CORRECTION = re.compile(r"不是|不再|不用|其實|搞錯|記錯|更正|改成|改了|換成|沒有再|戒|取消|不.{1,6}了|分手|離職|搬")
+_CORRECTION = re.compile(r"不是|不再|不用|搞錯|記錯|更正|改成|改了|換成|沒有再|戒|取消|不.{1,6}了|分手|離職|搬")
+_BIRTHDAY = re.compile(r"(?:我|主人)?的?生日(?:其實)?(?:是|在|：|:)?\s*\d{1,2}\s*[月/]\s*\d{1,2}[日號]?")
+_PREFERENCE = re.compile(
+    r"^(?:主人|我)?(?:現在|目前|最近)?(?:已經)?(?:最|很)?"
+    r"(不再喜歡|不喜歡|討厭|喜歡|不再|不愛|愛|戒掉|戒|改|常|不(?=[喝吃玩]))(喝|吃|玩)?"
+    r"([^，。！？、；,!?]{1,18}?)了?$"
+)
+
+
+def _preference(text: str):
+  """只比對簡單、主詞明確的偏好，不把「咖啡」和「咖啡牛奶」當成同一件事。"""
+  match = _PREFERENCE.fullmatch(text.strip("。！ "))
+  if not match:
+    return None
+  verb, action, subject = match.groups()
+  if verb == "改" and not action:
+    return None
+  return subject.lower(), verb in ("不再喜歡", "不喜歡", "討厭", "不再", "不愛", "戒掉", "戒", "不")
 
 
 def check_changes(turns: list, day: date, diary: str, add: dict, remove: list) -> tuple:
   """小模型會編造或亂刪，只留下主人真的說過的，並補上日期。"""
   said = "\n".join(pin_dates(text, day) for _, text, _ in turns if not is_event(text))
   add = {
-      field: [pin_dates(item, day) for item in items if is_grounded(item, said)]
+      field: [pin_dates(item, day) for item in items if len(item) <= 80 and is_grounded(item, said)]
       for field, items in add.items()
   }
-  if _CORRECTION.search(said):
-    remove = [item for item in remove if is_grounded(item, said)]
-  else:
-    remove = []
-  return pin_dates(diary, day), add, remove
+  # 小模型有時把同一個有日期的行程也放進永久資料，結果取消後仍會被提起。
+  for field in ("profile", "habits", "games"):
+    for item in list(add.get(field, [])):
+      dated_plan = re.search(r"\d+[月/]\d+日?.{0,6}(?:要|打算|預計|準備)", item)
+      event = planned_event(item, day, [])
+      if event or (dated_plan and "生日" not in item):
+        add[field].remove(item)
+        if not event or planned_event(item, day, add.get("notes", [])):
+          add.setdefault("notes", []).append(item)
+  corrections = []
+  for part, actor in statements(said):
+    if actor:
+      continue
+    if _CORRECTION.search(part):
+      corrections.append(part)
+    # 明確說出的偏好和感受即使模型漏寫也能保留。
+    if len(part) > 60 or re.search(r"以前|曾經|小時候|或是|還是|聽說|過去|原本", part):
+      continue
+    if part.startswith("我") and _BIRTHDAY.fullmatch(part) and parse_birthday(part):
+      profile = add.setdefault("profile", [])
+      profile[:] = [item for item in profile if not _BIRTHDAY.fullmatch(item)]
+      profile.append(part)
+    elif part.startswith(("我", "現在戒", "改喝", "改吃", "改玩")):
+      pref = _preference(part)
+      if pref:
+        habits = add.setdefault("habits", [])
+        habits[:] = [item for item in habits if not ((other := _preference(item)) and other[0] == pref[0])]
+        habits.append(part.removeprefix("我"))
+    if planned_event(part, day, add.get("notes", [])):
+      add.setdefault("notes", []).append(part)
+    if _MOOD.search(part) and part.startswith(("我", "有點", "真的", "好", "很")):
+      if not any(part in note for note in add.get("notes", [])):
+        add.setdefault("notes", []).append(part)
+  remove = [item for item in remove if any(is_grounded(item, part, correction=True) for part in corrections)]
+  return verified_entry(pin_dates(diary, day), turns, day), add, remove
 
 
 def merge_memory(memory: dict, add: dict, remove: list) -> dict:
   """只增減有變動的項目，模型漏寫舊記憶時才不會弄丟。"""
-  known = {_plain(item) for items in memory.values() for item in items}
   result = {}
-  for field, (_, limit) in MEMORY_FIELDS.items():
+  known = {_plain(item) for items in memory.values() for item in items if item not in remove}
+  for field in MEMORY_FIELDS:
     items = [item for item in memory.get(field, []) if item not in remove]
     for new in add.get(field, []):
       plain = _plain(new)
-      if not plain or plain in known:
+      if not plain:
+        continue
+      preference = _preference(new) if field == "habits" else None
+      if preference:
+        opposite = (preference[0], not preference[1])
+        items = [item for item in items if _preference(item) != opposite]
+      if field == "profile" and new.startswith("我") and _BIRTHDAY.fullmatch(new) and parse_birthday(new):
+        # 複合資料、家人與寵物的生日都不能整筆覆寫。
+        items = [item for item in items if not _BIRTHDAY.fullmatch(item) or parse_birthday(item) == parse_birthday(new)]
+      if plain in known:
         continue
       known.add(plain)
-      # 「喜歡奶茶」之後說「喜歡奶茶，半糖」，留比較完整的那一項
-      items = [item for item in items if _plain(item) not in plain] + [new[:80]]
-    # 使用者自己寫的可能超過上限，只有新增時才捨棄最舊的
-    keep = max(limit, len(memory.get(field, [])))
-    result[field] = items[-keep:]
+      # 只有原文完整保留、後面補充細節才合併，避免誤刪同名的舊資料。
+      items = [item for item in items if not (new.startswith(item) and new[len(item):].startswith(("叫", "，", "（")))]
+      items.append(new)
+    result[field] = items
   return result
+
+
+def update_stats(state: dict, add: dict, day: date) -> None:
+  """只保留仍在編輯器裡的記憶統計，手動刪除時一起清除。"""
+  current = {item for group in state["memory"].values() for item in group}
+  stats = {item: info for item, info in state.get("memory_stats", {}).items() if item in current}
+  for item in {item for group in add.values() for item in group} & current:
+    stats[item] = {"day": day.isoformat(), "count": stats.get(item, {}).get("count", 0) + 1}
+  state["memory_stats"] = stats
 
 
 def _plain(text: str) -> str:

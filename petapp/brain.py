@@ -20,7 +20,7 @@ from .files import Attachment
 from .live2d import list_characters
 from .llm import LLMClient, is_ollama, runs_locally
 from .local_ai import is_builtin
-from .memory import ReminderStore, check_changes, memory_prompt, merge_memory
+from .memory import ReminderStore, check_changes, memory_prompt, merge_memory, select_memory, update_stats
 from .persona import CHAT_NOTE, CHAT_RULE, DEFAULT_CARD, asks_doing, doing
 from .state import StateStore
 from .system import idle_seconds, is_fullscreen
@@ -147,6 +147,8 @@ class Brain(QObject):
   companion_changed = pyqtSignal(bool)
   listening_changed = pyqtSignal(bool)
   memory_changed = pyqtSignal()
+  memory_edit_finishing = pyqtSignal()
+  history_cleared = pyqtSignal()
   diary_changed = pyqtSignal()
   bond_changed = pyqtSignal()
   character_changed = pyqtSignal()
@@ -179,6 +181,7 @@ class Brain(QObject):
     self._absent_days = 0
     self._counting = False
     self._histories = {}
+    self._earlier = {}
     self._last_turn = self._diary_retry = 0.0
     self._alive = set()
     self._chat = None
@@ -264,6 +267,7 @@ class Brain(QObject):
     self.state = self.states.get(self.folder)
     self.bond = Bond(self.state["bond"])
     self.history = self._histories.setdefault(self.folder, [])
+    self.earlier = self._earlier.setdefault(self.folder, [])
     self._live()
 
   @property
@@ -293,6 +297,7 @@ class Brain(QObject):
   def select_character(self, folder: str) -> None:
     if folder == self.folder:
       return
+    self.memory_edit_finishing.emit()
     if self._chat:  # 上一個角色講到一半的話不能算在新角色頭上
       self._chat.cancel()
       self._chat = None
@@ -315,6 +320,7 @@ class Brain(QObject):
     self.config["characters"].pop(folder, None)
     self.states.forget(folder)
     self._histories.pop(folder, None)
+    self._earlier.pop(folder, None)
     self.save_soon()
 
   # ----------------- 好感度 -----------------
@@ -361,12 +367,12 @@ class Brain(QObject):
     return self._chat is not None
 
   # ----------------- 對話 -----------------
-  def _system_prompt(self, tools: bool = True) -> str:
+  def _system_prompt(self, tools: bool = True, query: str = "") -> str:
     today = _logical_day(datetime.now())
     return build_system(
         self.config.persona(self.folder),
-        memory_prompt(self.memory, today),
-        diary.recent(self.journal, today),
+        memory_prompt(self.memory, today, query, self.state["memory_stats"], self.state["cares"]),
+        "" if diary.asks_fact(query) else diary.recent(self.journal, today),
         self.bond.prompt(self.config.card(self.folder)["stages"]) if self.config["bond_enabled"] else "",
         TOOL_RULE if tools else "",
         CHAT_RULE,
@@ -391,9 +397,12 @@ class Brain(QObject):
       profile = self.config.chat_profile()
       note = TOOL_NOTE if wants_action(text) and not runs_locally(profile) else ""
       today = _logical_day(datetime.now())
-      found = diary.recall(self.journal, text, today)
-      facts = [str(fact) for group in self.memory.values() if isinstance(group, list) for fact in group]
-      talked = "".join(str(message["content"]) for message in self.history)
+      pending = self.state["pending"] if self.config["diary_enabled"] else []
+      query, summary = diary.context(text, self.history, pending, self.earlier, today)
+      found = diary.recall(self.journal, query, today)
+      selected = select_memory(self.memory, today, query, self.state["memory_stats"], self.state["cares"])
+      facts = [fact for group in selected.values() for fact in group]
+      talked = summary + "".join(str(m["content"]) for m in self.history if m["role"] == "user")
       unsure = diary.unsure(text, found, facts, talked, today)
       # 最小的模型每句話都會提到剛才在做的事，所以主人問起時才告訴它
       now = "" if runs_locally(profile) and not asks_doing(text) else f"（你剛才正在{doing(datetime.now())}）\n"
@@ -403,7 +412,7 @@ class Brain(QObject):
         now += f"（你自己最近的生活，用自己的話講，只到這裡，後面還沒發生，不要自己加：{life}）\n"
       if not wants_action(text) and runs_locally(profile):
         note = CHAT_NOTE  # 要他做事時不加，否則小模型會只顧著聊天、忘記呼叫工具
-      self._ask(now + found + text + unsure + note, "", remember=text)
+      self._ask(now + found + summary + text + unsure + note, "", remember=text, query=query)
 
   def send_file(self, attachment: Attachment, request: str) -> None:
     vision = self.config.vision_profile()
@@ -504,7 +513,9 @@ class Brain(QObject):
     return companion.due_cares(self.state["cares"], _logical_day(datetime.now()))
 
   def _cared(self, cares: list) -> None:
-    self.state["cares"].update(cares)
+    for note, stage in cares:
+      if note in self.state["cares"] and self.state["cares"][note] != "done":
+        self.state["cares"][note] = stage
 
   def _birthday(self):
     return companion.parse_birthday(self.config["birthday"]) or companion.find_birthday(self.memory["profile"])
@@ -555,7 +566,7 @@ class Brain(QObject):
     return self.config["idle_chat"]["quiet_fullscreen"] and self.is_fullscreen()
 
   def _ask(
-      self, prompt: str, hint: str, tools: bool = True, max_tokens=None, done=None, help_text="", **extra
+      self, prompt: str, hint: str, tools: bool = True, max_tokens=None, done=None, help_text="", query="", **extra
   ) -> None:
     """done：說完之後要做的事。help_text：不管 AI 有沒有回答都要讓主人看到的內容。"""
     profile = self.config.chat_profile()
@@ -584,7 +595,7 @@ class Brain(QObject):
       extra["tool_request"] = request
     worker = ChatWorker(
         profile,
-        self._system_prompt(tools),
+        self._system_prompt(tools, query),
         self.history,
         prompt,
         runner,
@@ -753,8 +764,16 @@ class Brain(QObject):
         {"role": "user", "content": prompt},
         {"role": "assistant", "content": with_mood(for_history(reply), mood)},
     ]
-    del self.history[: -2 * max(1, self.config["history_turns"])]
+    limit = 2 * max(1, self.config["history_turns"])
+    today = _logical_day(datetime.now())
+    for message in self.history[:-limit]:
+      if message["role"] == "user" and not diary.is_event(message["content"]):
+        self.earlier.append((today, message["content"][:160]))
+    del self.earlier[:-12]
+    del self.history[:-limit]
     if self.config["diary_enabled"]:
+      if not diary.is_event(prompt):
+        companion.settle_events(self.state["cares"], diary.pin_dates(prompt, today), today)
       now = datetime.now().isoformat(timespec="seconds")
       self.state["pending"].append([now, prompt[:600], reply[:600]])
       del self.state["pending"][: -diary.PENDING_TURNS]
@@ -788,17 +807,23 @@ class Brain(QObject):
     if self._diary_worker or not self.unwritten or not self.config.can_chat():
       return
     # 一次只寫一天，昨天沒寫完的不會混進今天
-    days = [_logical_day(datetime.fromisoformat(turn[0])) for turn in self.state["pending"]]
-    turns = [turn for turn, day in zip(self.state["pending"], days) if day == days[0]]
+    # 離線累積的長對話分批處理，留空間給內建大腦的人設、舊印象和輸出。
+    pending = self.state["pending"]
+    first_day = _logical_day(datetime.fromisoformat(pending[0][0]))
+    turns = []
+    for turn in pending[:10]:
+      if _logical_day(datetime.fromisoformat(turn[0])) != first_day:
+        break
+      turns.append(turn)
     worker = self._diary_worker = DiaryWorker(
         profile,
         self.character_name,
         self.config.persona(self.folder, brief=True),
         self.memory,
         turns,
-        days[0],
+        first_day,
     )
-    worker.written.connect(bind(self._on_diary, self.state, turns, days[0].isoformat()))
+    worker.written.connect(bind(self._on_diary, self.state, turns, first_day.isoformat()))
     worker.failed.connect(self._on_diary_failed)
     worker.finished.connect(self._on_diary_done)
     self.launch(worker)
@@ -807,11 +832,18 @@ class Brain(QObject):
   def _on_diary(self, state, turns, day, text: str, add: dict, remove: list) -> None:
     if state["pending"][: len(turns)] != turns:
       return  # 寫的時候主人已經要求忘記
+    if state is self.state:
+      self.memory_edit_finishing.emit()
     del state["pending"][: len(turns)]
-    text, add, remove = check_changes(turns, date.fromisoformat(day), text, add, remove)
+    written_on = date.fromisoformat(day)
+    text, add, remove = check_changes(turns, written_on, text, add, remove)
     diary.add_entry(state["journal"], day, turns[-1][0][11:16], text)
     state["memory"] = merge_memory(state["memory"], add, remove)
+    update_stats(state, add, written_on)
     companion.track(state["cares"], state["memory"]["notes"], _logical_day(datetime.now()))
+    for _, said, _ in turns:
+      if not diary.is_event(said):
+        companion.settle_events(state["cares"], diary.pin_dates(said, written_on), written_on)
     self.save_soon()
     if state is self.state:  # 寫完時可能已經換成別的角色
       self.memory_changed.emit()
@@ -834,14 +866,22 @@ class Brain(QObject):
 
   def set_memory(self, memory: dict) -> None:
     self.state["memory"] = memory
+    update_stats(self.state, {}, _logical_day(datetime.now()))
     companion.track(self.state["cares"], memory["notes"], _logical_day(datetime.now()))
     self.save_soon()
     self.memory_changed.emit()
 
   def forget_all(self) -> None:
+    if self._chat:
+      self._chat.cancel()
+      self._chat = None
+      self._line = None
+      self.speech.stop_speaking()
     self.journal.clear()
     self.state["pending"].clear()
     self.history.clear()
+    self.earlier.clear()
+    self.history_cleared.emit()
     self.set_memory({field: [] for field in self.memory})
 
   def game_over(self, result: str) -> None:
@@ -856,6 +896,8 @@ class Brain(QObject):
 
   def clear_history(self) -> None:
     self.history.clear()
+    self.earlier.clear()
+    self.history_cleared.emit()
     self.state["pending"].clear()
     self.save_soon()
     self.diary_changed.emit()
@@ -902,7 +944,8 @@ class Brain(QObject):
         chat,
         vision,
         self.config.persona(self.folder),
-        memory_prompt(self.memory, _logical_day(datetime.now())),
+        memory_prompt(self.memory, _logical_day(datetime.now()), stats=self.state["memory_stats"],
+                      cares=self.state["cares"]),
         self.config["companion_seconds"],
     )
     worker.commentary.connect(bind(self._on_commentary, worker))

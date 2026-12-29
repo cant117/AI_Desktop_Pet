@@ -9,8 +9,8 @@ import os
 import re
 import time
 
-from PyQt6.QtCore import QEvent, QFile, QObject, Qt, QTime, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QDesktopServices, QKeySequence
+from PyQt6.QtCore import QEvent, QFile, QObject, QSize, Qt, QTime, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -45,10 +46,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_NAME, companion, local_ai, stories, tts
+from . import APP_NAME, VERSION, companion, local_ai, stories, tts
 from .ambience import SOUNDS
 from .brain import Brain
 from .config import (
+    ASSET_DIR,
     CUSTOM_VOICE,
     MODEL_DIR,
     PLAIN_TUNING,
@@ -87,7 +89,7 @@ from .persona import (
 )
 from .relation import RELATIONS
 from .system import autostart_enabled, set_autostart
-from .theme import MENU_STYLE, PANEL_STYLE
+from .theme import MENU_STYLE, PANEL_STYLE, panel_icon
 from .voice import VOICES
 from .weather import WeatherError, fetch_weather
 from .workers import TaskWorker
@@ -115,6 +117,22 @@ def hint(text: str) -> QLabel:
 
 def section(text: str) -> QLabel:
   return QLabel(text, objectName="section")
+
+
+def app_logo(size):
+  image = QLabel()
+  image.setFixedSize(size, size)
+  image.setPixmap(QPixmap(os.path.join(ASSET_DIR, "icon.png")).scaled(
+      size * 2, size * 2, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+  ))
+  image.setScaledContents(True)
+  return image
+
+
+def divider():
+  line = QWidget(objectName="separator")
+  line.setFixedHeight(1)
+  return line
 
 
 def set_status(label: QLabel, text: str, state: str) -> None:
@@ -152,7 +170,12 @@ class Page(QWidget):
     self.body = QVBoxLayout(self)
     self.body.setContentsMargins(28, 22, 28, 22)
     self.body.setSpacing(10)
-    self.body.addWidget(QLabel(self.title, objectName="title"))
+    self.header = QHBoxLayout()
+    self.heading = QLabel(self.title, objectName="title")
+    self.heading.setTextFormat(Qt.TextFormat.PlainText)
+    self.header.addWidget(self.heading)
+    self.header.addStretch()
+    self.body.addLayout(self.header)
 
   def form(self) -> QFormLayout:
     form = QFormLayout()
@@ -217,10 +240,25 @@ class ChatInput(QTextEdit):
   submitted = pyqtSignal()
 
   def __init__(self):
-    super().__init__(objectName="talk", acceptRichText=False, placeholderText="輸入訊息，Enter 送出，Shift+Enter 換行")
+    super().__init__(objectName="talk", acceptRichText=False, placeholderText="輸入訊息…")
     self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
     self.textChanged.connect(self._fit)
     self._fit()
+
+  def _highlight(self, active):
+    box = self.parentWidget()
+    if box and box.objectName() == "composer":
+      box.setProperty("active", active)
+      box.style().unpolish(box)
+      box.style().polish(box)
+
+  def focusInEvent(self, event):
+    super().focusInEvent(event)
+    self._highlight(True)
+
+  def focusOutEvent(self, event):
+    super().focusOutEvent(event)
+    self._highlight(False)
 
   def _fit(self):
     self.setFixedHeight(max(40, min(130, int(self.document().size().height()) + 16)))
@@ -244,15 +282,39 @@ class ChatPage(Page):
     super().__init__(brain)
     self._pending = None
     self._last_time = None
+    clear = QPushButton("清空對話", objectName="quiet")
+    clear.clicked.connect(self._clear)
+    self.header.addWidget(clear)
+    if open_window:
+      pop = QPushButton(panel_icon("pop"), " 獨立視窗")
+      pop.clicked.connect(open_window)
+      self.header.addWidget(pop)
+    self.body.addWidget(divider())
 
     self.scroll = QScrollArea()
     self.scroll.setWidgetResizable(True)
+    self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    self.scroll.viewport().installEventFilter(self)
     holder = QWidget(objectName="page")
     self.rows = QVBoxLayout(holder)
     self.rows.setContentsMargins(0, 0, 8, 0)
-    self.rows.setSpacing(8)
-    self.empty = hint("還沒有對話。在下面輸入訊息，或到桌面上摸摸他。")
-    self.rows.addWidget(self.empty)
+    self.rows.setSpacing(14)
+    self.empty = QWidget()
+    greeting = QVBoxLayout(self.empty)
+    greeting.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    greeting.setSpacing(12)
+    self.portrait = QLabel(objectName="portrait")
+    self.portrait.setFixedSize(96, 96)
+    self.portrait.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    self.intro = QLabel(objectName="intro")
+    self.intro.setTextFormat(Qt.TextFormat.PlainText)
+    self.intro.setWordWrap(True)
+    self.intro.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    tip = hint("從今天發生的一件小事開始吧。")
+    tip.setWordWrap(False)
+    for widget in (self.portrait, self.intro, tip):
+      greeting.addWidget(widget, 0, Qt.AlignmentFlag.AlignHCenter)
+    self.rows.addWidget(self.empty, 1)
     self.rows.addStretch()
     self.scroll.setWidget(holder)
     self.scroll.verticalScrollBar().rangeChanged.connect(
@@ -260,23 +322,18 @@ class ChatPage(Page):
     )
     self.body.addWidget(self.scroll, 1)
 
-    row = QHBoxLayout()
+    composer = QWidget(objectName="composer")
+    row = QHBoxLayout(composer)
+    row.setContentsMargins(6, 5, 10, 5)
     self.input = ChatInput()
     self.input.submitted.connect(self._send)
-    send = QPushButton("送出", objectName="primary")
+    send = QPushButton(panel_icon("send", "white"), " 送出", objectName="primary")
     send.clicked.connect(self._send)
-    clear = QPushButton("清空對話")
-    clear.clicked.connect(self._clear)
     row.addWidget(self.input, 1)
     row.addWidget(send)
-    row.addWidget(clear)
-    if open_window:
-      pop = QPushButton("獨立視窗")
-      pop.clicked.connect(open_window)
-      row.addWidget(pop)
-    for i in range(1, row.count()):
-      row.setAlignment(row.itemAt(i).widget(), Qt.AlignmentFlag.AlignBottom)
-    self.body.addLayout(row)
+    self.body.addWidget(composer)
+    self.body.addWidget(hint("Enter 送出　·　Shift + Enter 換行"))
+    self._greeting()
 
     brain.user_said.connect(lambda text: self._add("mine", text))
     brain.thinking.connect(self._on_thinking)
@@ -287,11 +344,24 @@ class ChatPage(Page):
     brain.focus_alert.connect(lambda text: self._add("theirs", text))
     brain.help_offered.connect(lambda text: self._finish("theirs", text))
     brain.character_changed.connect(self._on_character)
+    brain.history_cleared.connect(self._clear_rows)
+
+  def _greeting(self):
+    name = self.brain.character_name
+    self.intro.setText(f"想跟{name}聊點什麼？")
+    if self.brain.folder == BUILTIN and name == DEFAULT_CARD["name"]:
+      self.portrait.setPixmap(QPixmap(os.path.join(ASSET_DIR, "icon.png")).scaled(
+          76, 76, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+      ))
+    else:
+      self.portrait.setPixmap(panel_icon("chat").pixmap(42, 42))
 
   def refresh(self):
+    self._greeting()
     self.input.setFocus()
 
   def _on_character(self):
+    self._greeting()
     self._discard_pending()
     if self.rows.count() > 2:
       label = hint(f"── 換成「{self.brain.character_name}」了 ──")
@@ -336,16 +406,20 @@ class ChatPage(Page):
     label.ensurePolished()
     metrics = label.fontMetrics()
     natural = max(metrics.horizontalAdvance(x) for x in label.text().split("\n")) + 38
-    width = min(natural, max(260, int(self.scroll.viewport().width() * 0.76)))
-    label.setMinimumHeight(0)  # 先放掉原本的高度再量
-    label.setFixedSize(width, label.heightForWidth(width))  # 高度也要算，否則長訊息會少一行
+    width = min(natural, max(180, int(self.scroll.viewport().width() * 0.8)))
+    # 先套用新寬度，否則 Qt 會沿用較寬的舊下限來算高度，縮小時會少一行。
+    label.setFixedWidth(width)
+    label.setMinimumHeight(0)
+    label.setFixedHeight(label.heightForWidth(width))
 
-  def resizeEvent(self, event):
-    super().resizeEvent(event)
-    for i in range(self.rows.count()):
-      label = self.rows.itemAt(i).widget()
-      if label and label.objectName() in ("mine", "theirs", "problem"):
-        self._fit(label)
+  def eventFilter(self, watched, event):
+    # 獨立視窗第一次打開或捲軸出現時，頁面和實際可用的寬度會先後改變。
+    if event.type() == QEvent.Type.Resize and watched is self.scroll.viewport():
+      for i in range(self.rows.count()):
+        label = self.rows.itemAt(i).widget()
+        if label and label.objectName() in ("mine", "theirs", "problem"):
+          self._fit(label)
+    return super().eventFilter(watched, event)
 
   def _on_thinking(self, text):
     self._discard_pending()
@@ -373,11 +447,15 @@ class ChatPage(Page):
   def _clear(self):
     if self.brain.is_thinking:
       return
+    self.brain.clear_history()
+
+  def _clear_rows(self):
     self._pending = self._last_time = None
     while self.rows.count() > 2:
-      self.rows.takeAt(1).widget().deleteLater()
+      widget = self.rows.takeAt(1).widget()
+      widget.hide()
+      widget.deleteLater()
     self.empty.show()
-    self.brain.clear_history()
 
 
 class ChatWindow(QWidget):
@@ -390,7 +468,7 @@ class ChatWindow(QWidget):
     self.resize(480, 700)
     self.setMinimumSize(380, 420)
     self.page = ChatPage(brain)
-    self.heading = self.page.body.itemAt(0).widget()
+    self.heading = self.page.heading
     layout = QVBoxLayout(self)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.addWidget(self.page)
@@ -900,18 +978,24 @@ class WelcomeDialog(QDialog):
     layout = QVBoxLayout(self)
     layout.setContentsMargins(26, 22, 26, 20)
     layout.setSpacing(9)
-    layout.addWidget(QLabel("要怎麼讓他開口說話？", objectName="title"))
-    layout.addWidget(hint("選一個就好，之後可以在「API 連線」更換。"))
+    header = QHBoxLayout()
+    header.setSpacing(15)
+    header.addWidget(app_logo(58))
+    intro = QVBoxLayout()
+    intro.addWidget(QLabel(f"歡迎使用{APP_NAME}", objectName="title"))
+    intro.addWidget(hint("選擇聊天方式，之後可以在「API 連線」更換。"))
+    header.addLayout(intro, 1)
+    layout.addLayout(header)
+    layout.addWidget(divider())
     model = local_ai.MODELS[local_ai.recommended()]
     size = local_ai.download_size(local_ai.recommended()) / 1e9
     ready = local_ai.installed(local_ai.recommended())
     for choice, title, detail in (
         ("builtin", "使用內建大腦（建議）" if ready else "下載內建大腦（建議）",
-         "不用註冊、不用付費，"
-         + ("已經下載好了，馬上就能離線聊天。" if ready else f"下載 {size:.1f} GB 後就能離線聊天。")
-         + f"電腦建議有 {model.memory} GB 記憶體。"),
+         ("可直接離線聊天。" if ready else f"下載 {size:.1f} GB 後可離線聊天。")
+         + f"免費免註冊，建議 {model.memory} GB 記憶體。"),
         ("key", "貼上免費金鑰",
-         "到 Groq 註冊一個帳號並複製金鑰。不佔電腦資源，但每天約 100 次，對話會傳到 Groq。"),
+         "到 Groq 註冊並複製金鑰。對話會傳到 Groq，免費額度依服務規定而定。"),
         ("own", "我已經有 Ollama 或 API",
          "自己填寫服務網址、金鑰和模型。"),
     ):
@@ -2144,17 +2228,31 @@ class MemoryPage(Page):
 
   def __init__(self, brain):
     super().__init__(brain)
+    self.total = QLabel(objectName="badge")
+    self.header.addWidget(self.total)
     self.owner = hint("")
     self.body.addWidget(self.owner)
-    self.body.addWidget(section("關係"))
-    self.body.addWidget(
+    card = QWidget(objectName="card")
+    inside = QVBoxLayout(card)
+    inside.setContentsMargins(16, 12, 16, 12)
+    inside.setSpacing(8)
+    self.body.addWidget(card)
+    options = QHBoxLayout()
+    options.addWidget(
         self.checkbox(
             "好感與心情會影響他的語氣",
             self.config["bond_enabled"],
             self.bind("", "bond_enabled", self._show_bond),
         )
     )
-    form = self.form()
+    options.addStretch()
+    restart = QPushButton("重新認識", objectName="quiet")
+    restart.clicked.connect(self._reset_bond)
+    options.addWidget(restart)
+    inside.addLayout(options)
+    form = QFormLayout()
+    form.setHorizontalSpacing(14)
+    inside.addLayout(form)
     self.affinity, self.affinity_text = QProgressBar(textVisible=False), QLabel()
     self.mood, self.mood_text = QProgressBar(textVisible=False), QLabel()
     for label, bar, text in (
@@ -2168,28 +2266,32 @@ class MemoryPage(Page):
       row.addWidget(text)
       form.addRow(label, row)
     self.story = hint("")
-    self.body.addWidget(self.story)
-    restart = QPushButton("重新認識")
-    restart.clicked.connect(self._reset_bond)
-    self.body.addLayout(button_row(restart))
+    inside.addWidget(self.story)
     brain.bond_changed.connect(self._show_bond)
-    self.body.addWidget(section("主人印象本"))
-    self.body.addWidget(hint("他寫日記時會順便整理，每次聊天都會參考。每行一項，可以直接修改。"))
+    self.body.addWidget(hint("寫日記時會自動整理印象。每行一件事，點進去就能修改。"))
     self._edits = {}
     self._loading = False
     self._timer = QTimer(self, singleShot=True, interval=700)
     self._timer.timeout.connect(self._save)
-    for field, (label, _) in MEMORY_FIELDS.items():
-      self.body.addWidget(section(label))
+    grid = QGridLayout()
+    grid.setHorizontalSpacing(16)
+    grid.setVerticalSpacing(7)
+    self.body.addLayout(grid)
+    for index, (field, (label, _)) in enumerate(MEMORY_FIELDS.items()):
+      row, column = divmod(index, 2)
+      grid.addWidget(section(label), row * 2, column)
       edit = QTextEdit(acceptRichText=False)
-      edit.setFixedHeight(110)
+      edit.setAccessibleName(label)
+      edit.setPlaceholderText("尚未記錄")
+      edit.setFixedHeight(104)
       edit.textChanged.connect(self._changed)
       self._edits[field] = edit
-      self.body.addWidget(edit)
-    forget = QPushButton("全部遺忘")
+      grid.addWidget(edit, row * 2 + 1, column)
+    forget = QPushButton("全部遺忘", objectName="quiet")
     forget.clicked.connect(self._forget)
     self.body.addLayout(button_row(forget))
     self.body.addStretch(1)
+    brain.memory_edit_finishing.connect(self.flush)
     brain.memory_changed.connect(self.refresh)
     brain.character_changed.connect(self._on_character)
     self.refresh()
@@ -2221,10 +2323,9 @@ class MemoryPage(Page):
   def refresh(self):
     met = date.fromisoformat(self.brain.state["met"])
     days = (date.today() - met).days
-    self.owner.setText(
-        f"這是「{self.brain.character_name}」和你的關係與記憶，每個角色各自獨立。"
-        f"你們從 {met:%Y/%m/%d} 認識到現在{f'，{days} 天了' if days > 0 else ''}。"
-    )
+    self.total.setText(f"{sum(map(len, self.brain.memory.values()))} 則印象")
+    self.owner.setTextFormat(Qt.TextFormat.PlainText)
+    self.owner.setText(f"你和{self.brain.character_name}認識的第 {max(1, days + 1)} 天　·　每個角色的記憶各自保存")
     self.story.setText(
         stories.progress_text(self.brain.state["story"]) + "。每天會發生一件小事，可以問他今天過得怎麼樣。"
         "關係變近會有新的故事，也會在日記裡寫下心裡話。沒空來的日子不會扣好感。"
@@ -2262,6 +2363,8 @@ class DiaryPage(Page):
 
   def __init__(self, brain):
     super().__init__(brain)
+    self.total = QLabel(objectName="badge")
+    self.header.addWidget(self.total)
     self.owner = hint("")
     self.body.addWidget(self.owner)
     self.body.addWidget(
@@ -2281,7 +2384,7 @@ class DiaryPage(Page):
     self.list = QListWidget(objectName="list")
     self.list.setFixedWidth(180)
     self.list.currentItemChanged.connect(self._show_day)
-    self.text = QTextEdit(acceptRichText=False)
+    self.text = QTextEdit(acceptRichText=False, objectName="entry")
     self.text.setMinimumHeight(260)
     self.text.textChanged.connect(self._edited)
     row.addWidget(self.list)
@@ -2289,9 +2392,9 @@ class DiaryPage(Page):
     self.body.addLayout(row, 1)
     self.status = hint("")
     self.body.addWidget(self.status)
-    self.write = QPushButton("現在寫日記")
+    self.write = QPushButton("現在寫日記", objectName="primary")
     self.write.clicked.connect(brain.write_diary)
-    self.remove = QPushButton("刪除這一天")
+    self.remove = QPushButton("刪除這一天", objectName="quiet")
     self.remove.clicked.connect(self._remove)
     self.body.addLayout(button_row(self.write, self.remove))
     self._loading = False
@@ -2310,6 +2413,8 @@ class DiaryPage(Page):
     self.refresh()
 
   def refresh(self):
+    self.total.setText(f"{len(self.brain.journal)} 天日記")
+    self.owner.setTextFormat(Qt.TextFormat.PlainText)
     self.owner.setText(
         f"「{self.brain.character_name}」會把和你聊的事寫成日記，聊天時再翻出相關的部分。可以直接修改。"
     )
@@ -2692,26 +2797,46 @@ class ControlPanel(QWidget):
     self.game = None
     self.pages = {
         "chat": ChatPage(brain, self.chat_window.open),
-        "api": ApiPage(brain),
+        "diary": DiaryPage(brain),
+        "memory": self.memory_page,
+        "focus": FocusPage(brain),
+        "activity": ActivityPage(brain),
         "persona": PersonaPage(brain),
         "character": CharacterPage(brain),
         "look": LookPage(brain, reset_position, apply_hotkey),
         "voice": VoicePage(brain),
-        "focus": FocusPage(brain),
-        "activity": ActivityPage(brain),
-        "memory": self.memory_page,
-        "diary": DiaryPage(brain),
+        "api": ApiPage(brain),
         "apps": AppsPage(brain),
     }
     layout = QHBoxLayout(self)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(0)
+    rail = QWidget(objectName="rail")
+    rail.setFixedWidth(180)
+    side = QVBoxLayout(rail)
+    side.setContentsMargins(12, 18, 12, 16)
+    side.setSpacing(12)
+    brand = QHBoxLayout()
+    brand.setContentsMargins(7, 0, 0, 6)
+    brand.setSpacing(10)
+    brand.addWidget(app_logo(36))
+    brand.addWidget(QLabel(APP_NAME, objectName="brand"), 1)
+    side.addLayout(brand)
     self.nav = QListWidget(objectName="nav")
-    self.nav.setFixedWidth(168)
+    self.nav.setIconSize(QSize(19, 19))
+    self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    self.nav.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+    side.addWidget(self.nav, 1)
+    side.addWidget(divider())
+    footer = hint(f"v{VERSION}　·　自動儲存")
+    footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    side.addWidget(footer)
     self.stack = QStackedWidget()
     self._guard = WheelGuard(self)
     for key, page in self.pages.items():
-      self.nav.addItem(page.title)
+      item = QListWidgetItem(panel_icon(key), "  " + page.title)
+      item.setSizeHint(QSize(140, 43))
+      self.nav.addItem(item)
       if key == "chat":  # 聊天頁自己會捲動
         self.stack.addWidget(page)
       else:
@@ -2726,7 +2851,7 @@ class ControlPanel(QWidget):
     self.ensurePolished()
     align_labels(self)
     self.nav.currentRowChanged.connect(self._switch)
-    layout.addWidget(self.nav)
+    layout.addWidget(rail)
     layout.addWidget(self.stack, 1)
     self.nav.setCurrentRow(0)
 
