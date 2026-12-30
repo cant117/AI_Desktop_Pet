@@ -7,12 +7,14 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import re
+import threading
 from urllib.parse import parse_qs, quote, urlparse
+import wave
 
 import edge_tts
 import requests
 
-from . import local_voice
+from . import local_voice, sovits
 from .config import LOCAL_SERVICE, LOCAL_VOICE, decrypt_key, direct_local, is_local, new_id
 from .errors import LLMError
 
@@ -87,6 +89,7 @@ TAGS = {
     "professional": "專業", "educational": "教學", "entertainment": "娛樂",
     "social-media": "短影音", "relaxed": "放鬆",
 }
+FEWEST = 1.0  # 每秒連一個字都不到，就不可能是錄音的完整內容
 GENDERS = {"female": "女聲", "male": "男聲", "neutral": "中性"}
 
 
@@ -150,7 +153,7 @@ def _request(service: dict, method: str, path: str, **kwargs):
     raise TTSError(f"{service['name']} 太久沒有回應") from e
   except requests.RequestException as e:
     if service["kind"] == "gptsovits":
-      raise TTSError("連不上 GPT-SoVITS，請先啟動它的 api_v2.py，並確認網址和連接埠") from e
+      raise TTSError("GPT-SoVITS 中斷了，顯示卡的記憶體可能不夠。下一句會再試一次") from e
     hint = "，請確認本機服務已啟動" if is_local(base) else "，請檢查網路與 Base URL"
     raise TTSError(f"連不上 {service['name']}{hint}") from e
   if response.status_code == 200:
@@ -166,6 +169,8 @@ def _request(service: dict, method: str, path: str, **kwargs):
     hints = {404: "網址不對，要啟動的是 api_v2.py", 400: "合成失敗"}
   hint = hints.get(response.status_code, f"服務回傳錯誤 {response.status_code}")
   reason = _reason(response)
+  if "prompt_text cannot be empty" in reason:
+    raise TTSError("你的 GPT-SoVITS 用的是 v3 或 v4 模型，一定要填錄音說了什麼。請到「語音」按「修改內容」，一字不漏打出來")
   raise TTSError(f"{service['name']}：{hint}" + (f"（{reason}）" if reason else ""))
 
 
@@ -254,6 +259,36 @@ def synthesize(service: dict, voice: str, text: str, rate: int, sample: dict = N
   return audio
 
 
+def matches(text: str, seconds: float) -> bool:
+  """錄音的文字夠不夠長。只打了幾個字的話，GPT-SoVITS 會發不出完整的聲音。"""
+  return len(re.findall(r"\w", text)) >= seconds * FEWEST
+
+
+def _spoken_in(sample: dict) -> str:
+  """錄音裡說的話。沒填或明顯不完整就不用，讓它只聽聲音。"""
+  try:
+    with wave.open(sample["path"], "rb") as recorded:
+      seconds = recorded.getnframes() / recorded.getframerate()
+  except (OSError, EOFError, wave.Error) as e:
+    raise TTSError("找不到這個音色的錄音檔，請重新加入") from e
+  return sample["text"] if matches(sample["text"], seconds) else ""
+
+
+def warm(service: dict, sample: dict) -> None:
+  """角色開始想回覆時就先準備，第一句才不用多等。"""
+  if service["kind"] == LOCAL_VOICE:
+    local_voice.engine.warm(sample["path"])
+  elif service.get("folder") and not sovits.runner.running:
+    threading.Thread(target=_warm, args=(service, sample), daemon=True).start()
+
+
+def _warm(service: dict, sample: dict) -> None:
+  try:
+    _from_sample(service, sample, "嗯。", 1.0)  # 第一次合成要多花幾秒準備
+  except TTSError:
+    pass  # 真的要念的時候會再回報
+
+
 def _from_sample(service: dict, sample: dict, text: str, speed: float) -> bytes:
   if service["kind"] == LOCAL_VOICE:
     try:
@@ -262,12 +297,17 @@ def _from_sample(service: dict, sample: dict, text: str, speed: float) -> bytes:
       raise TTSError(str(e)) from e
   if not is_local(service["base_url"]):
     raise TTSError("GPT-SoVITS 要和曉妤日記在同一台電腦，才讀得到你的錄音")
+  spoken = _spoken_in(sample)
+  try:
+    url = sovits.runner.ensure(service.get("folder", ""), direct_local(service["base_url"].strip().rstrip("/")))
+  except LLMError as e:
+    raise TTSError(str(e)) from e
   foreign = re.search(r"[\u3040-\u30ff\uac00-\ud7af]", text)
-  return _request(service, "POST", "/tts", json={
+  return _request({**service, "base_url": url}, "POST", "/tts", json={
       "text": text,
       "text_lang": "auto" if foreign else "zh",  # zh 是中英混合
       "ref_audio_path": sample["path"],
-      "prompt_text": sample["text"],
+      "prompt_text": spoken,
       "prompt_lang": sample["lang"],
       "text_split_method": "cut0",  # 送來時已經切成一句一句
       "speed_factor": round(speed, 2),

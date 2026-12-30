@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PyQt6.QtWebEngineWidgets import QWebEngineView  # noqa: F401  要在 QApplication 之前匯入
 from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
 
-from petapp import config as settings, local_ai, local_voice, recording, tts
+from petapp import config as settings, local_ai, local_voice, recording, sovits, tts
 from petapp.brain import Brain
 from petapp.config import LOCAL_SERVICE, LOCAL_VOICE, Config
 from petapp.errors import LLMError
@@ -35,6 +35,9 @@ from petapp.memory import ReminderStore
 from petapp.panel import RecordingVoiceDialog, VoicePage
 from petapp.state import StateStore
 from tests.test_core import FakeServer
+
+
+FIND = sovits.find
 
 
 def tone(seconds, silence=0.0, volume=0.3):
@@ -58,6 +61,9 @@ class Folder(unittest.TestCase):
       folder = mock.patch.object(module, name, os.path.join(self.folder, "brain" if name == "BRAIN_DIR" else "engine"))
       folder.start()
       self.addCleanup(folder.stop)
+    search = mock.patch.object(sovits, "find", return_value="")  # 不去翻測試電腦的硬碟
+    search.start()
+    self.addCleanup(search.stop)
 
   def file(self, clip, name="我的 錄音.wav"):
     path = os.path.join(self.folder, name)
@@ -109,7 +115,7 @@ class SovitsTest(Folder):
     )
     self.addCleanup(server.close)
     service = {**tts.new_service("gptsovits"), "base_url": server.url}
-    sample = {"path": "C:\\音色\\a.wav", "text": "你好呀。", "lang": "ja"}
+    sample = {"path": self.file(tone(3)), "text": "你好呀。", "lang": "ja"}
     self.assertEqual(tts.synthesize(service, "a.wav", "今天好冷喔。", 5, sample), b"RIFF")
     path, headers, body = server.requests[0]
     self.assertEqual(path, "/tts")
@@ -127,10 +133,75 @@ class SovitsTest(Folder):
       tts.synthesize(service, "a.wav", "嗨", 0, sample)
     with self.assertRaisesRegex(tts.TTSError, "同一台電腦"):
       tts.synthesize({**service, "base_url": "http://192.168.1.5:9880"}, "a.wav", "嗨", 0, sample)
-    with self.assertRaisesRegex(tts.TTSError, "先啟動"):
+    with self.assertRaisesRegex(tts.TTSError, "選擇它的資料夾"):
       tts.synthesize({**service, "base_url": "http://127.0.0.1:1"}, "a.wav", "嗨", 0, sample)
     with self.assertRaisesRegex(tts.TTSError, "重新加入"):
       tts.synthesize(service, "a.wav", "嗨", 0)
+
+  def test_incomplete_text_is_not_used(self):
+    server = FakeServer((200, b"RIFF"), (200, b"RIFF"), (400, {"Exception": "prompt_text cannot be empty when using SoVITS_V3"}))
+    self.addCleanup(server.close)
+    service = {**tts.new_service("gptsovits"), "base_url": server.url}
+    sample = {"path": self.file(tone(8)), "text": "嘿嘿", "lang": "ja"}
+    tts.synthesize(service, "", "今天好冷。", 0, sample)
+    tts.synthesize(service, "", "今天好冷。", 0, {**sample, "text": ""})
+    self.assertEqual([r[2]["prompt_text"] for r in server.requests], ["", ""])
+    with self.assertRaisesRegex(tts.TTSError, "修改內容"):
+      tts.synthesize(service, "", "今天好冷。", 0, sample)
+
+  def package(self, *parents):
+    """假的整合包，用測試自己的 Python 當作它的程式。"""
+    folder = os.path.join(self.folder, *parents)
+    os.makedirs(os.path.join(folder, "runtime"))
+    for name in ("api_v2.py", "runtime/python.exe"):
+      open(os.path.join(folder, name), "w").close()
+    return folder
+
+  def test_find_folder(self):
+    inner = self.package("GPT-SoVITS-v2", "GPT-SoVITS-v2")
+    self.assertEqual(sovits.resolve(os.path.dirname(inner)), inner)
+    self.assertEqual(sovits.resolve(inner), inner)
+    self.assertEqual((sovits.resolve(""), sovits.resolve(self.samples)), ("", ""))
+    disk = types.SimpleNamespace(mountpoint=self.folder, opts="rw,fixed")
+    with mock.patch.object(sovits.psutil, "disk_partitions", return_value=[disk]), \
+        mock.patch.object(sovits.os.path, "expanduser", return_value=self.samples), \
+        mock.patch.dict(os.environ, {"OneDrive": self.samples}):
+      self.assertEqual(FIND(), inner)
+
+  def test_starts_and_stops_by_itself(self):
+    folder = self.package("GPT-SoVITS")
+    with open(os.path.join(folder, "api_v2.py"), "w", encoding="utf-8") as f:
+      f.write(
+          "import http.server, sys\n"
+          "print('気温')\n"  # 編碼不對就會在這裡結束
+          "class H(http.server.BaseHTTPRequestHandler):\n"
+          "  def do_GET(self): self.send_response(200); self.end_headers()\n"
+          "http.server.HTTPServer(('127.0.0.1', int(sys.argv[-1])), H).serve_forever()\n"
+      )
+    runner = sovits.Runner()
+    self.addCleanup(runner.stop)
+    with mock.patch.object(sovits, "PYTHON", sys.executable), mock.patch.object(sovits, "resolve", return_value=folder):
+      url = runner.ensure(folder, "http://127.0.0.1:1")
+      process = runner._process
+      self.assertEqual(runner.ensure(folder, "http://127.0.0.1:1"), url)  # 已經開好的繼續用
+      self.assertIs(runner._process, process)
+      runner.stop_if_idle()
+      self.assertTrue(runner.running)
+      runner._used -= sovits.IDLE_SECONDS + 1
+      runner.stop_if_idle()
+      self.assertFalse(runner.running)
+      self.assertIsNotNone(process.poll())
+      with open(os.path.join(folder, "api_v2.py"), "w") as f:
+        f.write("raise SystemExit(1)")
+      with self.assertRaisesRegex(LLMError, "啟動失敗"):
+        runner.ensure(folder, "http://127.0.0.1:1")
+
+  def test_uses_the_one_already_open(self):
+    server = FakeServer((200, {}))
+    self.addCleanup(server.close)
+    runner = sovits.Runner()
+    self.assertEqual(runner.ensure(self.folder, server.url), server.url)
+    self.assertFalse(runner.running)
 
 
 class LocalVoiceTest(Folder):
@@ -197,6 +268,11 @@ class LocalVoiceTest(Folder):
   def test_language(self):
     for text, code in (("今天玩 Minecraft", "zh"), ("おはよう", "ja"), ("안녕", "ko"), ("Good night!", "en"), ("3:05", "zh")):
       self.assertEqual(local_voice.language(text), code)
+
+  def test_words_read_wrong(self):
+    self.assertEqual(local_voice.readable("別著涼，睡著了，看著我"), "別着涼，睡着了，看着我")
+    self.assertEqual(local_voice.readable("這本名著很著名，效果顯著"), "這本名著很著名，效果顯著")
+    self.assertEqual(local_voice.readable("著しい変化です"), "著しい変化です")
 
   def test_engine(self):
     engine = local_voice.Engine()
@@ -269,9 +345,28 @@ class VoicePageTest(Folder):
     self.assertFalse(dialog.use.isEnabled())
     dialog.consent.setChecked(True)
     self.assertTrue(dialog.use.isEnabled())
+    self.assertNotIn("沒有打完整", dialog.note.text())
+    dialog.text.setText("嘿")
+    self.assertIn("沒有打完整", dialog.note.text())
     dialog.text.clear()
-    self.assertFalse(dialog.use.isEnabled())
+    self.assertTrue(dialog.use.isEnabled())
     dialog.reject()
+
+  def test_folder_is_filled_in(self):
+    sovits.find.return_value = "D:\\GPT-SoVITS"
+    dialog = self.dialog()
+    self.assertIn("不用自己開", dialog.note.text())
+    dialog.consent.setChecked(True)
+    dialog._use()
+    self.assertEqual([s["folder"] for s in self.config["tts_services"]], ["D:\\GPT-SoVITS"])
+    page = VoicePage(self.brain)
+    self.addCleanup(page.deleteLater)
+    self.assertEqual(page.place.path.text(), "D:\\GPT-SoVITS")
+    with mock.patch("petapp.panel.QFileDialog.getExistingDirectory", return_value=self.folder), \
+        mock.patch.object(QMessageBox, "information") as told:
+      page.place._choose()
+    told.assert_called_once()
+    self.assertEqual(self.config["tts_services"][0]["folder"], "D:\\GPT-SoVITS")
 
   def test_local_needs_download(self):
     dialog = self.dialog(engine=0)
@@ -317,6 +412,11 @@ class VoicePageTest(Folder):
     self.assertIn("合成失敗", problems[0])
 
     page.voices.setCurrentRow(0)
+    self.assertFalse(page.edit_spoken.isHidden())
+    with mock.patch("petapp.panel.SpokenTextDialog.exec", return_value=QDialog.DialogCode.Accepted), \
+        mock.patch("petapp.panel.QLineEdit.text", return_value="今天好冷喔。"):
+      page._edit_spoken()
+    self.assertEqual(self.config["voices"][0]["text"], "今天好冷喔。")
     with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
       page._remove()
     self.assertEqual((self.config["voices"], os.listdir(self.samples)), ([], []))

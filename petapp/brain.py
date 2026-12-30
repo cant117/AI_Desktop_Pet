@@ -11,7 +11,7 @@ import time
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from .bond import Bond, new_bond
-from . import companion, local_ai, local_voice, recording, stories
+from . import companion, local_ai, local_voice, recording, sovits, stories
 from .ambience import Ambience
 from .config import BUILTIN_CHARACTER, CUSTOM_VOICE, DEFAULTS, TUNING, Config, new_id, new_profile
 from . import diary
@@ -724,6 +724,7 @@ class Brain(QObject):
 
   def _check_brain(self) -> None:
     local_voice.engine.unload_if_idle()
+    sovits.runner.stop_if_idle()
     if is_builtin(self.config.chat_profile()):
       local_ai.server.stop_if_idle()
     else:
@@ -1316,6 +1317,7 @@ class Brain(QObject):
         worker.cancel()
     local_ai.server.stop()
     local_voice.engine.unload()
+    sovits.runner.stop()
     self.ambience.close()
     self.speech.close()
     stopped = all([worker.wait(1500) for worker in list(self._alive)])

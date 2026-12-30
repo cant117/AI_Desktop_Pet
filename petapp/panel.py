@@ -47,7 +47,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_NAME, VERSION, companion, local_ai, local_voice, recording, stories, tts
+from . import APP_NAME, VERSION, companion, local_ai, local_voice, recording, sovits, stories, tts
 from .ambience import SOUNDS
 from .brain import Brain
 from .config import (
@@ -1697,16 +1697,19 @@ class VoicePage(Page):
     self.voices.itemDoubleClicked.connect(self._use_selected)
     self.body.addWidget(self.voices)
     use, rename, remove = QPushButton("給目前角色使用"), QPushButton("改名"), QPushButton("刪除")
+    self.edit_spoken = QPushButton("修改內容")
+    self.edit_spoken.setToolTip("修改錄音裡說了什麼")
+    self.edit_spoken.clicked.connect(self._edit_spoken)
     use.clicked.connect(self._use_selected)
     rename.clicked.connect(self._rename)
     remove.clicked.connect(self._remove)
     self.voice_buttons = (use, rename, remove)
     self.voices.currentRowChanged.connect(self._update_buttons)
-    self.body.addLayout(button_row(*self.voice_buttons))
+    self.body.addLayout(button_row(use, self.edit_spoken, rename, remove))
 
     self.body.addWidget(section("配音服務"))
     self.body.addWidget(
-        hint("微軟音色免費，不用設定。要用其他雲端配音，先新增服務並貼上你的金鑰。自己架好的 GPT-SoVITS 也在這裡設定網址。")
+        hint("微軟音色免費，不用設定。要用其他雲端配音，先新增服務並貼上你的金鑰。電腦裡已經有的 GPT-SoVITS 也在這裡設定，會自動啟動。")
     )
     row = QHBoxLayout()
     row.setSpacing(8)
@@ -1739,6 +1742,8 @@ class VoicePage(Page):
     form.addRow("API 金鑰", self.key)
     form.addRow("模型", self.model)
     form.addRow("Base URL", self.base_url)
+    self.place = SovitsFolder(brain)
+    form.addRow("它的資料夾", self.place)
     self.service_note = QLabel()
     self.service_note.setWordWrap(True)
     form.addRow("", self.service_note)
@@ -1833,6 +1838,8 @@ class VoicePage(Page):
   def _update_buttons(self, _=None):
     for button in self.voice_buttons:
       button.setEnabled(self.voices.currentRow() >= 0)
+    item = self._selected()
+    self.edit_spoken.setVisible(bool(item and "text" in item and item["service"] != LOCAL_VOICE))
 
   def _selected(self):
     row = self.voices.currentRow()
@@ -1854,6 +1861,15 @@ class VoicePage(Page):
       item["name"] = name.strip()[:60]
       self.brain.save_soon()
       self._reload_voices()
+      self.refresh()
+
+  def _edit_spoken(self):
+    item = self._selected()
+    dialog = SpokenTextDialog(item, self)
+    if dialog.exec() == QDialog.DialogCode.Accepted:
+      item.update(text=dialog.text.text().strip(), lang=dialog.language.currentData())
+      self.brain.speech.forget()
+      self.brain.save_soon()
       self.refresh()
 
   def _remove(self):
@@ -1930,8 +1946,12 @@ class VoicePage(Page):
     self.model.addItems(tts.PROVIDERS[service["kind"]]["models"])
     self.model.setEditText(service["model"])
     self.base_url.setText(service["base_url"])
+    own = service["kind"] == "gptsovits"
     for field in (self.key, self.model):  # GPT-SoVITS 不用金鑰，模型在它自己那邊選
-      self.service_rows.setRowVisible(field, service["kind"] != "gptsovits")
+      self.service_rows.setRowVisible(field, not own)
+    self.service_rows.setRowVisible(self.place, own)
+    if own:
+      self.place.load(service)
     self._check_url(service)
 
   def _check_url(self, service):
@@ -2771,6 +2791,86 @@ class ImportVoiceDialog(QDialog):
     super().done(result)
 
 
+class SovitsFolder(QWidget):
+  """GPT-SoVITS 裝在哪裡。知道位置才能自動啟動，找得到就先幫忙填好。"""
+
+  changed = pyqtSignal()
+
+  def __init__(self, brain: Brain):
+    super().__init__()
+    self.brain = brain
+    self.service = None
+    row = QHBoxLayout(self)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(8)
+    self.path = QLineEdit(readOnly=True, placeholderText="還沒找到，請按「選擇」")
+    choose = QPushButton("選擇...", autoDefault=False)
+    choose.clicked.connect(self._choose)
+    row.addWidget(self.path, 1)
+    row.addWidget(choose)
+
+  def load(self, service: dict) -> None:
+    self.service = service
+    if not service.get("folder") and (found := sovits.find()):
+      service["folder"] = found
+      self.brain.save_soon()
+    self._show()
+
+  def _show(self) -> None:
+    self.path.setText(self.service.get("folder", ""))
+    self.path.setToolTip(self.path.text())
+
+  def _choose(self) -> None:
+    folder = QFileDialog.getExistingDirectory(self, "選擇 GPT-SoVITS 的資料夾", self.path.text())
+    if not folder:
+      return
+    found = sovits.resolve(folder)
+    if not found:
+      QMessageBox.information(
+          self, "不是這個資料夾",
+          "這裡面找不到 api_v2.py 和 runtime 資料夾。請選 GPT-SoVITS 整合包解壓縮後，放著 go-webui.bat 的那個資料夾。",
+      )
+      return
+    self.service["folder"] = found
+    self.brain.save_soon()
+    self._show()
+    self.changed.emit()
+
+
+class SpokenTextDialog(QDialog):
+  """修改已經加入的音色，錄音裡說了什麼。"""
+
+  def __init__(self, item: dict, parent=None):
+    super().__init__(parent, objectName="panel")
+    self.setWindowTitle(f"「{item['name']}」的錄音內容")
+    self.setStyleSheet(PANEL_STYLE)
+    self.setMinimumWidth(460)
+    layout = QVBoxLayout(self)
+    layout.setContentsMargins(24, 20, 24, 20)
+    layout.setSpacing(10)
+    layout.addWidget(hint("一字不漏打出錄音裡說的話，語氣會更像。不確定的話就留空。"))
+    form = QFormLayout()
+    form.setHorizontalSpacing(14)
+    form.setVerticalSpacing(9)
+    self.text = QLineEdit(item["text"])
+    self.language = language_box(item["lang"])
+    form.addRow("說了什麼", self.text)
+    form.addRow("錄音的語言", self.language)
+    layout.addLayout(form)
+    cancel, save = QPushButton("取消", autoDefault=False), QPushButton("儲存", objectName="primary")
+    cancel.clicked.connect(self.reject)
+    save.clicked.connect(self.accept)
+    layout.addLayout(button_row(cancel, save))
+
+
+def language_box(selected: str = "zh") -> QComboBox:
+  box = QComboBox()
+  for code, name in tts.LANGUAGES.items():
+    box.addItem(name, code)
+  box.setCurrentIndex(max(0, box.findData(selected)))
+  return box
+
+
 class RecordingVoiceDialog(QDialog):
   """用自己的一段錄音做音色，在自己的電腦上配音。"""
 
@@ -2800,11 +2900,14 @@ class RecordingVoiceDialog(QDialog):
       if service["kind"] == "gptsovits":
         self.engines.addItem(f"{service['name']}（{service['base_url']}）", service["id"])
     if self.engines.count() == 1:
-      self.engines.addItem("GPT-SoVITS（已經在這台電腦架好的人用）", "")
+      self.engines.addItem("GPT-SoVITS（這台電腦已經有的人用）", "")
     else:
       self.engines.setCurrentIndex(1)
     self.engines.currentIndexChanged.connect(self._refresh)
     form.addRow("配音方式", self.engines)
+    self.place = SovitsFolder(brain)
+    self.place.changed.connect(self._refresh)
+    form.addRow("它的資料夾", self.place)
     choose, self.record = QPushButton("選擇檔案...", autoDefault=False), QPushButton("用麥克風錄", autoDefault=False)
     choose.clicked.connect(self._choose)
     self.record.clicked.connect(self._toggle_record)
@@ -2833,12 +2936,10 @@ class RecordingVoiceDialog(QDialog):
       row.addWidget(widget)
     row.addStretch()
     form.addRow("使用哪一段", row)
-    self.text = QLineEdit(placeholderText="一字不漏打出這一段說的話，包含標點")
+    self.text = QLineEdit(placeholderText="可以不填。一字不漏打出來的話，語氣會更像")
     self.text.textChanged.connect(self._changed)
     form.addRow("說了什麼", self.text)
-    self.language = QComboBox()
-    for code, name in tts.LANGUAGES.items():
-      self.language.addItem(name, code)
+    self.language = language_box()
     self.language.currentIndexChanged.connect(self._changed)
     form.addRow("錄音的語言", self.language)
     self.name = QLineEdit(placeholderText="例如：我的聲音")
@@ -2881,10 +2982,13 @@ class RecordingVoiceDialog(QDialog):
     self.get.setText("取消下載" if downloading else f"下載本機配音（{local_voice.DOWNLOAD_GB} GB）")
     self.get.setVisible(missing)
     self.bar.setVisible(missing and downloading)
-    for field in (self.text, self.language):  # 內建的直接聽聲音，不用知道說了什麼
+    for field in (self.place, self.text, self.language):  # 內建的直接聽聲音，不用知道說了什麼
       self.form.setRowVisible(field, not self.local)
-    spoken = self.local or self.text.text().strip()
-    ready = bool(self._clip and spoken and self.consent.isChecked() and not missing)
+    if not self.local:
+      service = self.config.tts_service(self.engines.currentData()) or self.place.service or tts.new_service("gptsovits")
+      if service is not self.place.service:
+        self.place.load(service)
+    ready = bool(self._clip and self.consent.isChecked() and not missing)
     for button in (self.preview, self.use):
       button.setVisible(not missing)
       button.setEnabled(ready)
@@ -2892,9 +2996,16 @@ class RecordingVoiceDialog(QDialog):
     self.note.setText(
         "下載一次之後不用網路，文字和錄音都不會離開這台電腦。有獨立顯示卡時一句約等 1～4 秒，"
         "只用處理器會慢一些。說話時約用 3 GB 記憶體。"
-        if self.local else
-        "請先啟動 GPT-SoVITS 的 api_v2.py。預設網址是 http://127.0.0.1:9880，可以在「配音服務」修改。"
+        if self.local else self._sovits_note()
     )
+
+  def _sovits_note(self) -> str:
+    text = self.text.text().strip()
+    if self._clip and text and not tts.matches(text, self._selected().seconds):
+      return "這一段的文字看起來沒有打完整，會當作沒填。請一字不漏打出來，或留空。"
+    if self.place.path.text():
+      return "要說話時會自動在背景啟動它，第一次約等半分鐘，閒置 10 分鐘就關閉。不用自己開任何程式。"
+    return "選好資料夾就會自動啟動它。電腦裡沒有 GPT-SoVITS 的話，請改用內建的本機配音。"
 
   def _changed(self, _=None):
     self._discard()
@@ -2982,7 +3093,7 @@ class RecordingVoiceDialog(QDialog):
     """選了 GPT-SoVITS 又還沒有這項服務時，順便新增。"""
     service = self.config.tts_service(self.engines.currentData())
     if not service:
-      service = tts.new_service("gptsovits")
+      service = self.place.service
       self.config["tts_services"].append(service)
       self.engines.setItemData(self.engines.currentIndex(), service["id"])
       self.brain.save_soon()
