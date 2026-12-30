@@ -472,7 +472,7 @@ class PetWindow(QWidget):
 
   def _toggle_mic(self):
     self.mic_button.setChecked(True)  # 結束時由 listening_changed 還原
-    self.brain.listen()
+    self.brain.press_mic()
 
   def hideEvent(self, event):
     self._track_timer.stop()

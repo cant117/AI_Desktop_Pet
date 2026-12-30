@@ -5,6 +5,7 @@ import audioop
 from collections import OrderedDict
 import io
 import queue
+import re
 import threading
 import time
 
@@ -13,6 +14,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 import pygame
 import speech_recognition as sr
 
+from . import hearing
 from .text import SentenceSplitter, delivery, speakable
 from .tts import SAMPLED, TTSError, download_sample, parallel_limit, synthesize, warm
 
@@ -31,6 +33,7 @@ VOICES = {
 }
 
 MOUTH_STEP_MS = 50
+NOISE = re.compile(r"[嗯啊哦喔呃欸唉的。，]*")  # 本機辨識常把雜音聽成這些字，單獨出現時不理會
 CACHED_LINES = 24  # 打招呼這類固定台詞不用每次都重新付費合成
 
 
@@ -294,19 +297,38 @@ class SpeechPlayer(QThread):
 
 
 class ListenWorker(QThread):
+  """聽一句話，變成文字。"""
+
   recognized = pyqtSignal(str)
   status = pyqtSignal(str)
+
+  def __init__(self, local: bool = False):
+    """local：在這台電腦上辨識。失敗時不會改傳給 Google。"""
+    super().__init__()
+    self._local = local
+
+  def _understand(self, recognizer, audio) -> str:
+    if not self._local:
+      return recognizer.recognize_google(audio, language="zh-TW")
+    text = hearing.engine.recognize(audio.get_raw_data(convert_rate=hearing.RATE, convert_width=2))
+    if not text or NOISE.fullmatch(text):
+      raise sr.UnknownValueError()
+    return text
 
   def run(self):
     recognizer = sr.Recognizer()
     recognizer.dynamic_energy_threshold = True
+    if self._local:
+      hearing.engine.warm()
     try:
       with sr.Microphone() as source:
         recognizer.adjust_for_ambient_noise(source, duration=0.6)
         self.status.emit("（正在聽你說話...請講）")
         audio = recognizer.listen(source, timeout=6, phrase_time_limit=15)
       self.status.emit("（正在理解中...）")
-      self.recognized.emit(recognizer.recognize_google(audio, language="zh-TW"))
+      self.recognized.emit(self._understand(recognizer, audio))
+    except hearing.HearingError as e:
+      self.status.emit(str(e))
     except sr.WaitTimeoutError:
       self.status.emit("沒聽到聲音，你有在說話嗎？")
     except sr.UnknownValueError:

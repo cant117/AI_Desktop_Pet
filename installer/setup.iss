@@ -99,11 +99,12 @@ begin
     and (Pos(Lowercase(ExpandConstant('{app}\')), Lowercase(Command)) > 0) then
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#DataName}');
   DeleteFile(DataDir + '\download_brain');
-  if DirExists(DataDir + '\brain') or DirExists(DataDir + '\voice') then
-    if SuppressibleMsgBox('要一起刪除下載的內建大腦和本機配音嗎？可以空出硬碟空間，之後要用得重新下載。' + #13#10#13#10
+  if DirExists(DataDir + '\brain') or DirExists(DataDir + '\voice') or DirExists(DataDir + '\hearing') then
+    if SuppressibleMsgBox('要一起刪除下載的內建大腦、本機配音和語音輸入嗎？可以空出硬碟空間，之後要用得重新下載。' + #13#10#13#10
       + '設定、記憶、日記和你的音色會保留。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
     begin
       DelTree(DataDir + '\brain', True, True, True);
       DelTree(DataDir + '\voice', True, True, True);
+      DelTree(DataDir + '\hearing', True, True, True);
     end;
 end;

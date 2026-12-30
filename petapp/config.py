@@ -140,6 +140,8 @@ DEFAULTS = {
         "role": "zh-CN-XiaoyiNeural",
         "volume": 100,
     },
+    "listening": "google",  # 語音輸入在哪裡辨識："google" 或 "local"（這台電腦）
+    "mic_stays_on": True,  # 本機辨識時，按一次麥克風就一直聽，再按一次才關
     "tts_services": [],  # 雲端配音服務：{"id", "name", "kind", "base_url", "model", "api_key"}，GPT-SoVITS 另有 "folder"
     # 匯入的音色：{"id", "name", "service", "voice"}。用錄音做的，voice 是錄音檔名，另有 "text" 和 "lang"
     "voices": [],
@@ -166,6 +168,7 @@ DEFAULTS = {
         "bedtime": "23:30",
     },
     "briefing": {"enabled": True, "city": "", "last": ""},
+    "updates": {"enabled": True, "told": ""},  # told：已經提醒過的新版本
     "hotkey": {"enabled": True, "keys": "Ctrl+Alt+P"},
     # 每個角色的自訂內容：{資料夾: {"name", "view", "moods", "card", "relation", "voice"}}
     "characters": {},

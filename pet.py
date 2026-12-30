@@ -79,6 +79,7 @@ def main() -> int:
   pet.panel_requested.connect(panel.open)
   brain.setup_needed.connect(lambda: panel.open("api"))
   pet.show()
+  brain.watch_updates()
   if config.can_chat():
     local_ai.clear_download_request()
     brain.warm_up()

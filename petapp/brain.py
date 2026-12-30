@@ -11,7 +11,7 @@ import time
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from .bond import Bond, new_bond
-from . import companion, local_ai, local_voice, recording, sovits, stories
+from . import companion, hearing, local_ai, local_voice, open_mic, recording, sovits, stories, updates
 from .ambience import Ambience
 from .config import BUILTIN_CHARACTER, CUSTOM_VOICE, DEFAULTS, TUNING, Config, new_id, new_profile
 from . import diary
@@ -41,6 +41,8 @@ from .workers import (
 # 寫日記的時機：(至少幾輪對話, 安靜幾秒)。等對話停下來才寫，不會拖慢下一句回覆
 DIARY_MOMENTS = ((10, 0), (4, 20), (1, 120))
 DIARY_RETRY_SECONDS = 300
+CONTINUE_SECONDS = 5  # 他還沒回答就接著講，算同一段話
+UPDATE_HOURS = 12  # 一直開著的話，隔多久再查一次新版本
 PAUSE_SECONDS = 8  # 鍵盤和滑鼠停這麼久，才算主人停下來了
 FILE_REPLY_TOKENS = 1200  # 摘要或翻譯檔案需要比閒聊更長的回覆
 
@@ -163,6 +165,8 @@ class Brain(QObject):
   sleep_changed = pyqtSignal(bool)
   voice_problem = pyqtSignal(str)
   voice_changed = pyqtSignal()  # 本機配音下載完或刪除
+  hearing_changed = pyqtSignal()  # 本機語音輸入下載完、刪除或切換
+  update_found = pyqtSignal(str)  # 有新版本，內容是版本號
   brain_changed = pyqtSignal()  # 內建大腦下載、切換或刪除
   _focus_requested = pyqtSignal(int)  # 工具在背景執行緒呼叫，用訊號轉回主執行緒
 
@@ -190,6 +194,9 @@ class Brain(QObject):
     self._diary_worker = None
     self._companion = None
     self._listener = None
+    self.mic = None  # 一直開著的麥克風
+    self._heard = ("", 0.0)
+    self._spoken = ""  # 他最近說的話，用來認出麥克風收到的回音
     self._weather_task = None
 
     self.focus_phase = ""
@@ -218,6 +225,8 @@ class Brain(QObject):
     self._voice_problem = ""
     self.speech.failed.connect(lambda message: print(f"[語音] {message}"))
     self.speech.fell_back.connect(self._on_voice_fallback)
+    for said in (self.partial, self.replied, self.notice):
+      said.connect(self._on_said)
     self.speech.start()
 
     self._save_timer = QTimer(self, singleShot=True, interval=500)
@@ -239,12 +248,16 @@ class Brain(QObject):
     self._focus_timer.timeout.connect(self._tick_focus)
     self._focus_requested.connect(self.start_focus)
 
-    self.brain_download = self.voice_download = None
+    self.brain_download = self.voice_download = self.hearing_download = None
     for server in (local_ai.server, local_voice.engine.server):
       server.use_gpu = config["builtin_gpu"]
     self._brain_timer = QTimer(self, interval=60000)
     self._brain_timer.timeout.connect(self._check_brain)
     self._brain_timer.start()
+
+    self.new_version = ""
+    self._update_timer = QTimer(self, interval=UPDATE_HOURS * 3600 * 1000)
+    self._update_timer.timeout.connect(self._check_update)
 
   # ----------------- 設定 -----------------
   def save_soon(self) -> None:
@@ -724,6 +737,7 @@ class Brain(QObject):
 
   def _check_brain(self) -> None:
     local_voice.engine.unload_if_idle()
+    hearing.engine.unload_if_idle()
     sovits.runner.stop_if_idle()
     if is_builtin(self.config.chat_profile()):
       local_ai.server.stop_if_idle()
@@ -1020,10 +1034,10 @@ class Brain(QObject):
     if self._listener:
       return
     self.speech.stop_speaking()
-    worker = ListenWorker()
+    worker = ListenWorker(self.config["listening"] == "local")
     self._listener = worker
     worker.status.connect(self.notice)
-    worker.recognized.connect(self.send)
+    worker.recognized.connect(lambda text: self.send(hearing.called(text, self.character_name)))
     worker.finished.connect(self._on_listen_done)
     self.listening_changed.emit(True)
     self.launch(worker)
@@ -1031,6 +1045,122 @@ class Brain(QObject):
   def _on_listen_done(self) -> None:
     self._listener = None
     self.listening_changed.emit(False)
+
+  def press_mic(self) -> None:
+    """按下麥克風按鈕。用 Google 辨識時一次只聽一句，不會把一直收到的聲音傳出去。"""
+    if self.mic:
+      self.close_mic()
+    elif self.config["listening"] == "local" and self.config["mic_stays_on"]:
+      self.open_mic()
+    else:
+      self.listen()
+
+  def open_mic(self) -> None:
+    if self.mic or self._listener:
+      return
+    if not hearing.installed():
+      self.failed.emit("本機語音輸入的檔案不見了，請到「語音」重新下載")
+      self.listening_changed.emit(False)
+      return
+    worker = self.mic = open_mic.OpenMic(lambda: self.speech.busy)
+    worker.heard.connect(bind(self._on_heard, worker))
+    worker.interrupted.connect(self.speech.stop_speaking)
+    worker.failed.connect(self.failed)
+    worker.silent.connect(lambda: self.notice.emit("麥克風好像完全沒有聲音，看看是不是按到靜音了"))
+    worker.idle.connect(lambda: self.notice.emit("好一陣子沒聽到你說話，我先把麥克風關掉囉"))
+    worker.finished.connect(bind(self._on_mic_closed, worker))
+    self._heard = ("", time.monotonic())
+    self.launch(worker)
+    self.listening_changed.emit(True)
+    self.notice.emit("麥克風開著，直接跟我說話就好。再按一次就會關掉")
+
+  def close_mic(self, quiet: bool = False) -> None:
+    if self.mic:
+      self.mic.cancel()
+      self.mic = None
+      self.listening_changed.emit(False)
+      if not quiet:
+        self.notice.emit("麥克風關掉了")
+
+  def _on_mic_closed(self, worker) -> None:
+    if worker is self.mic:  # 裝置中斷或太久沒說話，不是主人關的
+      self.mic = None
+      self.listening_changed.emit(False)
+
+  def _on_heard(self, worker, text: str) -> None:
+    if worker is not self.mic or open_mic.is_echo(text, self._spoken):
+      return
+    if open_mic.CLOSE.fullmatch(text):
+      self.close_mic()
+      return
+    text = hearing.called(text, self.character_name)
+    before, at = self._heard
+    now = time.monotonic()
+    if before and self.is_thinking and now - at < CONTINUE_SECONDS:
+      text = f"{before}，{text}"  # 講到一半停頓了一下，合起來才聽得懂
+    self._heard = (text, now)
+    self.send(text)
+
+  def _on_said(self, text: str, _mood: str = "") -> None:
+    self._spoken = text
+
+  def keep_mic_on(self, enabled: bool) -> None:
+    self.config["mic_stays_on"] = enabled
+    if not enabled:
+      self.close_mic(quiet=True)
+    self.save_soon()
+
+  def use_local_hearing(self, enabled: bool) -> None:
+    self.config["listening"] = "local" if enabled else "google"
+    if not enabled:
+      self.close_mic(quiet=True)
+      hearing.engine.unload()
+    self.save_soon()
+    self.hearing_changed.emit()
+
+  def install_hearing(self) -> FileDownload:
+    """下載本機語音輸入，好了就直接改用。關掉視窗也會繼續。"""
+    if not self.hearing_download:
+      worker = self.hearing_download = FileDownload(hearing.install)
+      worker.succeeded.connect(lambda: self.use_local_hearing(True))
+      worker.finished.connect(self._hearing_download_over)
+      self.launch(worker)
+    return self.hearing_download
+
+  def _hearing_download_over(self) -> None:
+    self.hearing_download = None
+    self.hearing_changed.emit()
+
+  def remove_hearing(self) -> None:
+    self.close_mic(quiet=True)
+    hearing.remove()
+    self.use_local_hearing(False)
+
+  # ----------------- 新版本 -----------------
+  def watch_updates(self) -> None:
+    """打開程式後先等一下，不和打招呼、載入模型搶。"""
+    QTimer.singleShot(20000, self._check_update)
+    self._update_timer.start()
+
+  def _check_update(self) -> None:
+    if self.config["updates"]["enabled"]:
+      self.find_update().failed.connect(lambda message: print(f"[新版本] {message}"))
+
+  def find_update(self) -> TaskWorker:
+    worker = TaskWorker(updates.find_update)
+    worker.succeeded.connect(self._on_update)
+    self.launch(worker)
+    return worker
+
+  def _on_update(self, version: str) -> None:
+    self.new_version = version
+    self.update_found.emit(version)
+    told = self.config["updates"]
+    # 同一版只說一次，也不在全螢幕時打擾
+    if version and told["enabled"] and told["told"] != version and not self.is_fullscreen():
+      told["told"] = version
+      self.save_soon()
+      self.notice.emit(f"有新版本 v{version} 了，想更新的話，打開控制面板按左下角的按鈕。")
 
   # ----------------- 陪玩模式 -----------------
   @property
@@ -1142,6 +1272,8 @@ class Brain(QObject):
   def check_presence(self) -> None:
     self._check_diary()
     presence, idle = self.config["presence"], self.idle_seconds()
+    if self.mic:
+      idle = min(idle, time.monotonic() - self._heard[1])  # 用說的聊天時不會碰鍵盤，不能當成離開了
     away = presence["enabled"] and idle >= presence["away_minutes"] * 60
     if away and not self.sleeping and not self.is_thinking:
       self._away_since = datetime.now()
@@ -1158,6 +1290,7 @@ class Brain(QObject):
         self._announce(self._welcome_line())
       return
     busy = self.is_thinking or self.speech.busy or self.focus_phase or self.companion_on
+    busy = busy or bool(self.mic and self.mic.talking)  # 主人正在講話，先不要插嘴
     if self.sleeping or busy or self._is_quiet():
       return
     now = datetime.now()

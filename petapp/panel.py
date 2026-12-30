@@ -47,7 +47,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_NAME, VERSION, companion, local_ai, local_voice, recording, sovits, stories, tts
+from . import APP_NAME, VERSION, companion, hearing, local_ai, local_voice, recording, sovits, stories, tts, updates
 from .ambience import SOUNDS
 from .brain import Brain
 from .config import (
@@ -129,6 +129,10 @@ def app_logo(size):
   ))
   image.setScaledContents(True)
   return image
+
+
+def open_download_page() -> None:
+  QDesktopServices.openUrl(QUrl(updates.PAGE))
 
 
 def divider():
@@ -1322,10 +1326,36 @@ class LookPage(Page):
     self.body.addWidget(self.autostart)
     self.autostart_status = QLabel()
     self.body.addWidget(self.autostart_status)
+
+    self.body.addWidget(section("新版本"))
+    self.body.addWidget(self.checkbox("有新版本時提醒我", self.config["updates"]["enabled"], self.bind("updates", "enabled")))
+    self.body.addWidget(hint("打開程式時會到 GitHub 查一次版本號，不會傳送你的資料，也不會自動下載或安裝。"))
+    self.check = QPushButton("現在檢查")
+    self.check.clicked.connect(self._check_update)
+    self.download = QPushButton("打開下載頁", objectName="primary")
+    self.download.clicked.connect(open_download_page)
+    self.body.addLayout(button_row(self.check, self.download))
+    self.update_status = QLabel()
+    self.body.addWidget(self.update_status)
+    brain.update_found.connect(self._on_update)
+    self._on_update(brain.new_version)
+    set_status(self.update_status, "", "good")
     self.body.addStretch()
 
   def refresh(self):
     self.autostart.setChecked(autostart_enabled())
+
+  def _check_update(self):
+    self.check.setEnabled(False)
+    set_status(self.update_status, "正在檢查...", "busy")
+    worker = self.brain.find_update()
+    worker.failed.connect(lambda text: set_status(self.update_status, text, "bad"))
+    worker.finished.connect(lambda: self.check.setEnabled(True))
+
+  def _on_update(self, version):
+    self.download.setVisible(bool(version))
+    text = f"有新版本 v{version}，你現在用的是 v{VERSION}。" if version else f"v{VERSION} 已經是最新版。"
+    set_status(self.update_status, text, "good")
 
   def _set_keys(self):
     self.config["hotkey"]["keys"] = self.keys.keySequence().toString()
@@ -1641,6 +1671,110 @@ class CharacterPage(Page):
 
 
 # ----------------- 語音 -----------------
+class HearingCard(QWidget):
+  """語音輸入在哪裡辨識。下載由 Brain 進行，關掉面板也會繼續。"""
+
+  def __init__(self, brain: Brain):
+    super().__init__()
+    self.brain = brain
+    layout = QVBoxLayout(self)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(8)
+    layout.addWidget(section("語音輸入"))
+    self.note = hint("")
+    self.note.setOpenExternalLinks(True)
+    layout.addWidget(self.note)
+    self.places = QComboBox()
+    self.places.addItem("Google 語音辨識（要連網）", "google")
+    self.places.addItem("在這台電腦辨識（聲音不外傳）", "local")
+    self.places.activated.connect(self._choose)
+    self.main = QPushButton(objectName="primary")
+    self.main.clicked.connect(self._on_main)
+    self.remove = QPushButton("刪除檔案")
+    self.remove.clicked.connect(self._remove)
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    row.addWidget(self.places, 1)
+    row.addWidget(self.main)
+    row.addWidget(self.remove)
+    layout.addLayout(row)
+    self.stays = QCheckBox("按一次麥克風就一直聽，再按一次才關")
+    self.stays.setToolTip("講完一句停頓一下就會送出。10 分鐘沒說話會自動關掉，也可以說「關掉麥克風」")
+    self.stays.setChecked(brain.config["mic_stays_on"])
+    self.stays.toggled.connect(brain.keep_mic_on)
+    layout.addWidget(self.stays)
+    self.bar = QProgressBar(textVisible=False)
+    self.bar.setRange(0, 1000)
+    layout.addWidget(self.bar)
+    self.status = QLabel()
+    self.status.setWordWrap(True)
+    layout.addWidget(self.status)
+    brain.hearing_changed.connect(self.refresh)
+    self._show("", "good")
+
+  def refresh(self):
+    ready, downloading = hearing.installed(), self.brain.hearing_download is not None
+    local = self.brain.config["listening"] == "local"
+    self.places.setCurrentIndex(self.places.findData("local" if local else "google"))
+    self.places.setVisible(ready or local)
+    self.main.setVisible(downloading or not ready)
+    self.main.setText("取消下載" if downloading else f"下載本機語音輸入（{hearing.ARCHIVE.size / 1e6:.0f} MB）")
+    self.remove.setVisible(ready and not downloading)
+    self.stays.setVisible(ready and local)
+    self.bar.setVisible(downloading)
+    if ready and local:
+      text = "按桌寵的麥克風按鈕，直接說話就會送出。聲音只在這台電腦裡辨識，不會傳出去。用耳機的話，他說話時也能直接插話。"
+    elif ready:
+      text = "按桌寵的麥克風按鈕，說一句話就會送出，錄音會傳給 Google。改在這台電腦辨識，就能按一次一直聊。"
+    else:
+      text = (
+          "按桌寵的麥克風按鈕，說一句話就會送出。"
+          + ("本機語音輸入的檔案不見了，要重新下載才能用。" if local else "現在會把這句話的錄音傳給 Google。下載後可以改在這台電腦上辨識，按一次就能一直聊，沒有網路也能用。")
+          + "裝好約佔 240 MB。模型是阿里巴巴 FunASR 的 SenseVoiceSmall，下載代表你同意"
+          f"<a href='{hearing.LICENSE_URL}'>它的使用條款</a>。"
+      )
+    self.note.setText(text)
+    self.status.setVisible(bool(self.status.text()))
+
+  def _show(self, text: str, state: str):
+    set_status(self.status, text, state)
+    self.refresh()
+
+  def _choose(self):
+    self.brain.use_local_hearing(self.places.currentData() == "local")
+    self._show("", "good")
+
+  def _on_main(self):
+    download = self.brain.hearing_download
+    if download:
+      download.cancel()
+      self._show("正在停止...", "busy")
+      return
+    self.bar.setValue(0)
+    download = self.brain.install_hearing()
+    download.progress.connect(self._on_progress)
+    download.failed.connect(lambda text: self._show(text, "bad"))
+    download.cancelled.connect(lambda: self._show("已暫停，再按一次下載會從這裡繼續。", "busy"))
+    download.succeeded.connect(lambda: self._show("裝好了，之後說的話只在這台電腦裡辨識。", "good"))
+    self._show("正在連線...可以關掉這個視窗，會繼續在背景下載。", "busy")
+
+  def _on_progress(self, done, total):
+    self.bar.setValue(int(done * 1000 / total))
+    text = f"已下載 {done / 1e6:.0f}／{total / 1e6:.0f} MB" if done < total else "正在檢查和解壓縮，大約半分鐘..."
+    set_status(self.status, text, "busy")
+
+  def _remove(self):
+    answer = QMessageBox.question(
+        self, "刪除本機語音輸入", "要刪除下載的檔案嗎？會空出約 240 MB，語音輸入會改回 Google，錄音會傳給它。"
+    )
+    if answer == QMessageBox.StandardButton.Yes:
+      try:
+        self.brain.remove_hearing()
+        self._show("已刪除，語音輸入改回 Google。", "good")
+      except OSError:
+        self._show("刪除失敗，檔案可能正在使用中，請稍後再試。", "bad")
+
+
 class VoicePage(Page):
   title = "語音"
 
@@ -1690,6 +1824,8 @@ class VoicePage(Page):
     self.status.setWordWrap(True)
     self.status.setTextFormat(Qt.TextFormat.PlainText)
     self.body.addWidget(self.status)
+
+    self.body.addWidget(HearingCard(brain))
 
     self.body.addWidget(section("我匯入的音色"))
     self.voices = QListWidget(objectName="list")
@@ -1755,7 +1891,7 @@ class VoicePage(Page):
 
     self.body.addWidget(
         hint(
-            "朗讀的文字會傳給你選的配音服務，付費服務依字數計費。本機配音和同一台電腦的 GPT-SoVITS 不會。語音輸入使用 Google 語音辨識。"
+            "朗讀的文字會傳給你選的配音服務，付費服務依字數計費。本機配音和同一台電腦的 GPT-SoVITS 不會。"
             "請只使用你有權使用的聲音，不要複製沒有同意的真人聲音。"
         )
     )
@@ -3250,7 +3386,13 @@ class ControlPanel(QWidget):
     side.addWidget(divider())
     footer = hint(f"v{VERSION}　·　自動儲存")
     footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    self.update_button = QPushButton(objectName="primary")
+    self.update_button.setToolTip("打開 GitHub 的下載頁")
+    self.update_button.clicked.connect(open_download_page)
+    side.addWidget(self.update_button)
     side.addWidget(footer)
+    brain.update_found.connect(self._show_update)
+    self._show_update(brain.new_version)
     self.stack = QStackedWidget()
     self._guard = WheelGuard(self)
     for key, page in self.pages.items():
@@ -3274,6 +3416,10 @@ class ControlPanel(QWidget):
     layout.addWidget(rail)
     layout.addWidget(self.stack, 1)
     self.nav.setCurrentRow(0)
+
+  def _show_update(self, version: str):
+    self.update_button.setText(f"有新版 v{version}")
+    self.update_button.setVisible(bool(version))
 
   def _switch(self, row):
     self.stack.setCurrentIndex(row)

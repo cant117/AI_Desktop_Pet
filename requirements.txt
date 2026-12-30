@@ -8,3 +8,4 @@ pygame
 SpeechRecognition
 audioop-lts; python_version >= "3.13"
 PyAudio
+sherpa-onnx>=2.0.4

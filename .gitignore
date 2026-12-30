@@ -4,6 +4,7 @@ key.txt
 api_key.txt
 memory.json
 character_data.json
+character_data*.bak
 reminders.json
 *.wav
 
