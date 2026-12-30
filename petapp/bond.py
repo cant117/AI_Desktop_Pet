@@ -80,7 +80,7 @@ class Bond:
     data = self.data
     try:
       hours = (now - datetime.fromisoformat(data["seen"])).total_seconds() / 3600
-    except ValueError:
+    except (TypeError, ValueError):
       hours = 0
     data["seen"] = now.isoformat(timespec="seconds")
     if hours > 0:
@@ -116,7 +116,7 @@ class Bond:
     _, name, attitude = self.level
     attitude = ((stages or {}).get(name) or attitude).rstrip("。")
     return (
-        f"【目前關係】：對主人的好感是「{name}」（{self.affinity}/100），{attitude}。"
+        f"【目前關係】：對主人的好感是「{name}」，{attitude}。"
         f"現在{self.mood_label}。請在不違背人設的前提下，讓語氣自然反映關係與心情，"
         "不要直接說出數字。"
     )

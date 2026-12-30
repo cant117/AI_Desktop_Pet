@@ -4,6 +4,7 @@
 """
 
 from datetime import date, datetime
+import io
 import json
 import os
 import re
@@ -46,12 +47,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_NAME, VERSION, companion, local_ai, stories, tts
+from . import APP_NAME, VERSION, companion, local_ai, local_voice, recording, stories, tts
 from .ambience import SOUNDS
 from .brain import Brain
 from .config import (
     ASSET_DIR,
     CUSTOM_VOICE,
+    LOCAL_VOICE,
     MODEL_DIR,
     PLAIN_TUNING,
     PROVIDERS,
@@ -445,8 +447,6 @@ class ChatPage(Page):
       self._pending = None
 
   def _clear(self):
-    if self.brain.is_thinking:
-      return
     self.brain.clear_history()
 
   def _clear_rows(self):
@@ -517,6 +517,11 @@ class ApiPage(Page):
 
     self.body.addWidget(section("我的服務"))
     self.body.addWidget(hint("也可以接上自己的 AI 服務。變更會自動儲存。"))
+    self._awaiting_key = ""
+    self.groq = QPushButton("用 Groq 聊天（免費金鑰）")
+    self.groq.setToolTip("把聊天換成 Groq，只要貼上你的金鑰")
+    self.groq.clicked.connect(self.start_with_free_key)
+    self.body.addLayout(button_row(self.groq))
     columns = QHBoxLayout()
     columns.setSpacing(18)
     left = QVBoxLayout()
@@ -699,16 +704,25 @@ class ApiPage(Page):
     QDesktopServices.openUrl(QUrl(self._key_url(self._current() or {})))
 
   def start_with_free_key(self):
-    """首次啟動選「貼上免費金鑰」：準備好服務，只差貼上金鑰。"""
+    """用 Groq 聊天：準備好服務，沒有金鑰時只差貼上金鑰。"""
     ready = next((p for p in self.config["profiles"] if p.get("provider") == "groq"), None)
     if ready:
-      self.config["chat_profile"] = ready["id"]
       self._reload_list(ready["id"])
     else:
-      self._add_profile("groq", use=True)
-    set_status(self.status, "按「取得金鑰」註冊並建立金鑰，貼到上面，再按「測試連線」。免費額度每天約 100 次。", "busy")
+      ready = self._add_profile("groq")
+    if ready["api_key"]:
+      self._use_for_chat(ready)
+    else:
+      self._awaiting_key = ready["id"]  # 貼上金鑰才切換，原本能用的大腦不會中斷
+      set_status(self.status, "按「取得金鑰」註冊並建立金鑰，貼到上面就會改用 Groq。免費額度依 Groq 規定而定。", "busy")
     self.key.setFocus()
     QTimer.singleShot(100, lambda: self.window().show_widget(self.status))
+
+  def _use_for_chat(self, profile):
+    self._awaiting_key = ""
+    self.chat_combo.setCurrentIndex(self.chat_combo.findData(profile["id"]))
+    self._save_usage()
+    set_status(self.status, f"聊天已改用「{profile['name']}」。可以按「測試連線」確認。", "good")
 
   def _save_form(self, _=None) -> bool:
     profile = self._current()
@@ -737,6 +751,8 @@ class ApiPage(Page):
     self.list.currentItem().setText(profile["name"])
     self._reload_usage()
     self.brain.save_soon()
+    if new_key and self._awaiting_key == profile["id"]:
+      self._use_for_chat(profile)
     if ok and profile["base_url"].startswith("http://") and not is_local(profile["base_url"]):
       set_status(self.status, "這個網址沒有加密（http），金鑰與對話可能被攔截", "bad")
     return ok
@@ -748,14 +764,15 @@ class ApiPage(Page):
       self._show_key_state(profile)
       self.brain.save_soon()
 
-  def _add_profile(self, provider, use=False):
+  def _add_profile(self, provider) -> dict:
     profile = new_profile(provider)
     self.config["profiles"].append(profile)
-    if use or not self.config.chat_profile():
+    if not self.config.chat_profile():
       self.config["chat_profile"] = profile["id"]
     self.brain.save_soon()
     self._reload_list(profile["id"])
     (self.base_url if provider == "custom" else self.key).setFocus()
+    return profile
 
   def _remove_profile(self):
     profile = self._current()
@@ -994,7 +1011,7 @@ class WelcomeDialog(QDialog):
         ("builtin", "使用內建大腦（建議）" if ready else "下載內建大腦（建議）",
          ("可直接離線聊天。" if ready else f"下載 {size:.1f} GB 後可離線聊天。")
          + f"免費免註冊，建議 {model.memory} GB 記憶體。"),
-        ("key", "貼上免費金鑰",
+        ("key", "用 Groq 聊天（貼上免費金鑰）",
          "到 Groq 註冊並複製金鑰。對話會傳到 Groq，免費額度依服務規定而定。"),
         ("own", "我已經有 Ollama 或 API",
          "自己填寫服務網址、金鑰和模型。"),
@@ -1005,6 +1022,7 @@ class WelcomeDialog(QDialog):
       button.clicked.connect(lambda _, c=choice: self._choose(c))
       layout.addWidget(button)
       layout.addWidget(hint(detail))
+    layout.addWidget(hint("初次使用預設只顯示文字。開啟「語音」朗讀後，回覆文字會傳到配音服務。"))
     later = QPushButton("之後再說")
     later.clicked.connect(self.reject)
     row = QHBoxLayout()
@@ -1633,6 +1651,7 @@ class VoicePage(Page):
         "朗讀回覆", self.config["voice"]["enabled"], self._set_enabled
     )
     self.body.addWidget(self.enabled)
+    self.body.addWidget(hint("朗讀會把回覆文字傳送給微軟或你選擇的配音服務。想要文字不離開電腦，可以「用錄音做音色」，選擇本機配音。"))
     form = self.form()
     form.addRow(
         "音量",
@@ -1661,6 +1680,12 @@ class VoicePage(Page):
     reset.setToolTip("把音調、語速和少女感恢復成這個聲音的預設值")
     reset.clicked.connect(self._reset_tuning)
     self.body.addLayout(button_row(preview, reset, self.import_button))
+    self.record_button = QPushButton("用錄音做音色...")
+    self.record_button.setToolTip("用自己的一段錄音，在這台電腦上配音")
+    self.record_button.clicked.connect(self._from_recording)
+    self.remove_local = QPushButton("刪除本機配音檔案")
+    self.remove_local.clicked.connect(self._remove_local)
+    self.body.addLayout(button_row(self.record_button, self.remove_local))
     self.status = QLabel()
     self.status.setWordWrap(True)
     self.status.setTextFormat(Qt.TextFormat.PlainText)
@@ -1681,7 +1706,7 @@ class VoicePage(Page):
 
     self.body.addWidget(section("配音服務"))
     self.body.addWidget(
-        hint("微軟音色免費，不用設定。要用其他雲端配音，先新增服務並貼上你的金鑰。")
+        hint("微軟音色免費，不用設定。要用其他雲端配音，先新增服務並貼上你的金鑰。自己架好的 GPT-SoVITS 也在這裡設定網址。")
     )
     row = QHBoxLayout()
     row.setSpacing(8)
@@ -1717,6 +1742,7 @@ class VoicePage(Page):
     self.service_note = QLabel()
     self.service_note.setWordWrap(True)
     form.addRow("", self.service_note)
+    self.service_rows = form
     self.body.addWidget(self.service_form)
     for field in (self.service_name, self.key, self.base_url, self.model.lineEdit()):
       field.editingFinished.connect(self._save_service)
@@ -1724,7 +1750,7 @@ class VoicePage(Page):
 
     self.body.addWidget(
         hint(
-            "朗讀的文字會傳給你選的配音服務，付費服務依字數計費。語音輸入使用 Google 語音辨識。"
+            "朗讀的文字會傳給你選的配音服務，付費服務依字數計費。本機配音和同一台電腦的 GPT-SoVITS 不會。語音輸入使用 Google 語音辨識。"
             "請只使用你有權使用的聲音，不要複製沒有同意的真人聲音。"
         )
     )
@@ -1735,9 +1761,11 @@ class VoicePage(Page):
     brain.speech.fell_back.connect(lambda text: set_status(self.status, text, "bad"))
     brain.speech.started_speaking.connect(lambda _: set_status(self.status, "", "good"))
     brain.character_changed.connect(self.refresh)
+    brain.voice_changed.connect(self.refresh)
 
   def refresh(self):
     self._loading = True
+    self.remove_local.setVisible(local_voice.installed())
     voice = self.config.voice(self.brain.folder)
     self.enabled.setChecked(voice["enabled"])  # 右鍵選單也能開關語音
     self.owner.setText(f"「{self.brain.character_name}」的聲音")
@@ -1760,7 +1788,7 @@ class VoicePage(Page):
       self.bars[key].setToolTip("" if "custom" not in voice else "只有微軟語音可以調整")
     speed = "custom" not in voice or tts.supports_speed(voice["custom"]["service"])
     self.bars["rate"].setEnabled(speed)
-    self.bars["rate"].setToolTip("" if speed else "免費模型不支援調整語速")
+    self.bars["rate"].setToolTip("" if speed else "這個音色不支援調整語速")
     self._loading = False
 
   def _set(self, key, value):
@@ -1834,10 +1862,10 @@ class VoicePage(Page):
       return
     answer = QMessageBox.question(
         self, "刪除音色", f"要從清單移除「{item['name']}」嗎？使用它的角色會換回內建聲音。"
+        + ("程式存的那一小段錄音也會刪除，你原本的檔案不受影響。" if "text" in item else ""),
     )
     if answer == QMessageBox.StandardButton.Yes:
-      self.config["voices"].remove(item)
-      self.brain.save_soon()
+      self.brain.remove_voices([item])
       self._reload_voices()
       self.refresh()
 
@@ -1846,6 +1874,25 @@ class VoicePage(Page):
     dialog = ImportVoiceDialog(self.brain, self.services.currentData(), self)
     if dialog.exec() == QDialog.DialogCode.Accepted:
       self.imported(dialog.service_id, dialog.imported)
+
+  def _from_recording(self):
+    self._save_service()
+    dialog = RecordingVoiceDialog(self.brain, self)
+    if dialog.exec() == QDialog.DialogCode.Accepted:
+      self.imported(dialog.service_id, dialog.imported)
+    self._reload_services(self.services.currentData() or "")
+
+  def _remove_local(self):
+    using = sum(v["service"] == LOCAL_VOICE for v in self.config["voices"])
+    answer = QMessageBox.question(
+        self, "刪除本機配音", "要刪除下載的配音檔案嗎？會空出約 1.5 GB，之後要用得重新下載。"
+        + (f"有 {using} 個音色需要它，刪除後暫時不會出聲。" if using else ""),
+    )
+    if answer == QMessageBox.StandardButton.Yes:
+      try:
+        self.brain.remove_local_voice()
+      except OSError:
+        set_status(self.status, "刪除失敗，檔案可能正在使用中，請稍後再試。", "bad")
 
   def imported(self, service_id, item):
     self.brain.use_voice(self.brain.add_voice(service_id, item))
@@ -1883,6 +1930,8 @@ class VoicePage(Page):
     self.model.addItems(tts.PROVIDERS[service["kind"]]["models"])
     self.model.setEditText(service["model"])
     self.base_url.setText(service["base_url"])
+    for field in (self.key, self.model):  # GPT-SoVITS 不用金鑰，模型在它自己那邊選
+      self.service_rows.setRowVisible(field, service["kind"] != "gptsovits")
     self._check_url(service)
 
   def _check_url(self, service):
@@ -1912,19 +1961,11 @@ class VoicePage(Page):
     self.refresh()  # 換模型後，能不能調語速也會改變
 
   def _add_service(self, kind):
-    preset = tts.PROVIDERS[kind]
-    service = {
-        "id": new_id(),
-        "name": preset["name"],
-        "kind": kind,
-        "base_url": preset["base_url"],
-        "model": next(iter(preset["models"]), ""),
-        "api_key": "",
-    }
+    service = tts.new_service(kind)
     self.config["tts_services"].append(service)
     self.brain.save_soon()
     self._reload_services(service["id"])
-    (self.key if preset["base_url"] else self.base_url).setFocus()
+    (self.key if service["base_url"] and kind != "gptsovits" else self.base_url).setFocus()
 
   def _remove_service(self):
     service = self._service()
@@ -1937,8 +1978,7 @@ class VoicePage(Page):
     )
     if answer == QMessageBox.StandardButton.Yes:
       self.config["tts_services"].remove(service)
-      self.config["voices"] = [v for v in self.config["voices"] if v not in voices]
-      self.brain.save_soon()
+      self.brain.remove_voices(voices)
       self._reload_services()
       self._reload_voices()
       self.refresh()
@@ -2371,7 +2411,7 @@ class DiaryPage(Page):
         self.checkbox(
             "讓他寫日記",
             self.config["diary_enabled"],
-            self.bind("", "diary_enabled", self.refresh),
+            brain.set_diary_enabled,
         )
     )
     self.body.addWidget(hint("關閉後不會再寫日記和更新印象本，已經寫好的聊天時仍會參考。"))
@@ -2419,15 +2459,17 @@ class DiaryPage(Page):
         f"「{self.brain.character_name}」會把和你聊的事寫成日記，聊天時再翻出相關的部分。可以直接修改。"
     )
     count, enabled = self.brain.unwritten, self.config["diary_enabled"]
-    if self.brain.is_writing:
+    if not enabled:
+      text = f"已暫停寫日記。保留先前的 {count} 句，重新開啟後再整理。" if count else "已暫停寫日記。"
+    elif self.brain.is_writing:
       text = "正在寫日記..."
     elif count:
       text = f"還有 {count} 句話沒寫進日記，聊天停下來後就會寫。"
     else:
       text = "聊過的事都寫好了。" if self.brain.journal else "還沒有日記，先跟他聊聊天吧。"
     self.status.setText(text)
-    self.write.setEnabled(bool(count) and not self.brain.is_writing and self.config.can_chat())
-    self.write.setVisible(enabled or bool(count))
+    self.write.setEnabled(enabled and bool(count) and not self.brain.is_writing and self.config.can_chat())
+    self.write.setVisible(enabled)
     self._fill()
 
   def _fill(self, _=None):
@@ -2575,7 +2617,8 @@ class ImportVoiceDialog(QDialog):
     self.service = QComboBox()
     self.service.addItem(f"{tts.EDGE_NAME}，不需要金鑰", tts.EDGE)
     for service in self.config["tts_services"]:
-      self.service.addItem(service["name"], service["id"])
+      if service["kind"] not in tts.SAMPLED:  # 那種要用錄音做
+        self.service.addItem(service["name"], service["id"])
     self.service.setCurrentIndex(max(0, self.service.findData(service_id)))
     self.service.currentIndexChanged.connect(self._search)
     self.keyword = QLineEdit(placeholderText="搜尋名稱、風格或語言，例如：少女、溫柔、ja")
@@ -2725,6 +2768,272 @@ class ImportVoiceDialog(QDialog):
     self.brain.speech.stop_speaking()
     self.brain.speech.failed.disconnect(self._on_speech_failed)
     self.brain.speech.started_speaking.disconnect(self._on_speech_started)
+    super().done(result)
+
+
+class RecordingVoiceDialog(QDialog):
+  """用自己的一段錄音做音色，在自己的電腦上配音。"""
+
+  def __init__(self, brain: Brain, parent=None):
+    super().__init__(parent, objectName="panel")
+    self.brain = brain
+    self.config = brain.config
+    self._clip = None
+    self._recorder = None
+    self._draft = ""  # 試聽時存下來、還沒正式加入的錄音
+    self.setWindowTitle("用錄音做音色")
+    self.setStyleSheet(PANEL_STYLE)
+    self.setMinimumWidth(560)
+    layout = QVBoxLayout(self)
+    layout.setContentsMargins(24, 20, 24, 20)
+    layout.setSpacing(10)
+    layout.addWidget(hint(
+        "選一段只有一個人說話、沒有音樂和雜音的錄音，他就會用那個聲音說話。"
+        "錄音越清楚，聲音就越像。"
+    ))
+    form = self.form = QFormLayout()
+    form.setHorizontalSpacing(14)
+    form.setVerticalSpacing(9)
+    self.engines = QComboBox()
+    self.engines.addItem("內建的本機配音（不用另外安裝程式）", LOCAL_VOICE)
+    for service in self.config["tts_services"]:
+      if service["kind"] == "gptsovits":
+        self.engines.addItem(f"{service['name']}（{service['base_url']}）", service["id"])
+    if self.engines.count() == 1:
+      self.engines.addItem("GPT-SoVITS（已經在這台電腦架好的人用）", "")
+    else:
+      self.engines.setCurrentIndex(1)
+    self.engines.currentIndexChanged.connect(self._refresh)
+    form.addRow("配音方式", self.engines)
+    choose, self.record = QPushButton("選擇檔案...", autoDefault=False), QPushButton("用麥克風錄", autoDefault=False)
+    choose.clicked.connect(self._choose)
+    self.record.clicked.connect(self._toggle_record)
+    self.source = QLabel("還沒有錄音")
+    self.source.setTextFormat(Qt.TextFormat.PlainText)
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    row.addWidget(choose)
+    row.addWidget(self.record)
+    row.addWidget(self.source, 1)
+    form.addRow("錄音", row)
+    self.start, self.length = QDoubleSpinBox(), QDoubleSpinBox()
+    for box in (self.start, self.length):
+      box.setDecimals(1)
+      box.setSingleStep(0.5)
+      box.setSuffix(" 秒")
+    self.length.setRange(recording.MIN_SECONDS, recording.MAX_SECONDS)
+    self.length.setValue(5)
+    self.start.valueChanged.connect(self._changed)
+    self.length.valueChanged.connect(self._changed)
+    self.listen = QPushButton("聽這一段", autoDefault=False)
+    self.listen.clicked.connect(self._listen)
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    for widget in (QLabel("從"), self.start, QLabel("開始，取"), self.length, self.listen):
+      row.addWidget(widget)
+    row.addStretch()
+    form.addRow("使用哪一段", row)
+    self.text = QLineEdit(placeholderText="一字不漏打出這一段說的話，包含標點")
+    self.text.textChanged.connect(self._changed)
+    form.addRow("說了什麼", self.text)
+    self.language = QComboBox()
+    for code, name in tts.LANGUAGES.items():
+      self.language.addItem(name, code)
+    self.language.currentIndexChanged.connect(self._changed)
+    form.addRow("錄音的語言", self.language)
+    self.name = QLineEdit(placeholderText="例如：我的聲音")
+    form.addRow("音色名稱", self.name)
+    layout.addLayout(form)
+    self.consent = QCheckBox("這是我自己的聲音，或聲音的主人同意我這樣使用")
+    self.consent.toggled.connect(self._refresh)
+    layout.addWidget(self.consent)
+    self.note = hint("")
+    layout.addWidget(self.note)
+    self.bar = QProgressBar(textVisible=False)
+    self.bar.setRange(0, 1000)
+    layout.addWidget(self.bar)
+    self.status = QLabel()
+    self.status.setWordWrap(True)
+    self.status.setTextFormat(Qt.TextFormat.PlainText)
+    layout.addWidget(self.status)
+    self.get = QPushButton(objectName="primary", autoDefault=False)
+    self.get.clicked.connect(self._download)
+    self.preview = QPushButton("試聽效果", autoDefault=False)
+    self.preview.clicked.connect(self._preview)
+    self.use = QPushButton("加入並使用", objectName="primary", autoDefault=False)
+    self.use.clicked.connect(self._use)
+    layout.addLayout(button_row(self.get, self.preview, self.use))
+    brain.speech.failed.connect(self._on_speech_failed)
+    brain.speech.started_speaking.connect(self._on_speech_started)
+    brain.voice_changed.connect(self._refresh)
+    if brain.voice_download:
+      self._follow(brain.voice_download)
+    self._refresh()
+
+  # ----------------- 狀態 -----------------
+  @property
+  def local(self) -> bool:
+    return self.engines.currentData() == LOCAL_VOICE
+
+  def _refresh(self, _=None):
+    missing = self.local and not local_voice.installed()
+    downloading = self.brain.voice_download is not None
+    self.get.setText("取消下載" if downloading else f"下載本機配音（{local_voice.DOWNLOAD_GB} GB）")
+    self.get.setVisible(missing)
+    self.bar.setVisible(missing and downloading)
+    for field in (self.text, self.language):  # 內建的直接聽聲音，不用知道說了什麼
+      self.form.setRowVisible(field, not self.local)
+    spoken = self.local or self.text.text().strip()
+    ready = bool(self._clip and spoken and self.consent.isChecked() and not missing)
+    for button in (self.preview, self.use):
+      button.setVisible(not missing)
+      button.setEnabled(ready)
+    self.listen.setEnabled(self._clip is not None)
+    self.note.setText(
+        "下載一次之後不用網路，文字和錄音都不會離開這台電腦。有獨立顯示卡時一句約等 1～4 秒，"
+        "只用處理器會慢一些。說話時約用 3 GB 記憶體。"
+        if self.local else
+        "請先啟動 GPT-SoVITS 的 api_v2.py。預設網址是 http://127.0.0.1:9880，可以在「配音服務」修改。"
+    )
+
+  def _changed(self, _=None):
+    self._discard()
+    self._refresh()
+
+  def _discard(self):
+    recording.remove(self._draft)
+    self._draft = ""
+
+  # ----------------- 錄音 -----------------
+  def _choose(self):
+    path, _ = QFileDialog.getOpenFileName(self, "選擇錄音", "", recording.FILE_TYPES)
+    if not path:
+      return
+    try:
+      clip = recording.load(path)
+    except recording.RecordingError as e:
+      set_status(self.status, str(e), "bad")
+      return
+    self._set_clip(clip, os.path.basename(path))
+
+  def _set_clip(self, clip, name):
+    if clip.seconds < recording.MIN_SECONDS:
+      set_status(self.status, f"只有 {clip.seconds:.1f} 秒，至少要 {recording.MIN_SECONDS:.0f} 秒", "bad")
+      return
+    self._clip = clip
+    self.source.setText(f"{name[:28]}（{clip.seconds:.1f} 秒）")
+    self.start.setRange(0, max(0.0, clip.seconds - recording.MIN_SECONDS))
+    self.start.setValue(0)
+    self.length.setValue(min(clip.seconds, recording.MAX_SECONDS) if clip.seconds < 6 else 5)
+    set_status(self.status, "", "good")
+    self._changed()
+
+  def _toggle_record(self):
+    if self._recorder:
+      self._recorder.stop()
+      return
+    self.brain.speech.stop_speaking()
+    recorder = self._recorder = recording.Recorder()
+    recorder.recorded.connect(self._on_recorded)
+    recorder.failed.connect(lambda text: set_status(self.status, text, "bad"))
+    recorder.finished.connect(self._record_over)
+    self.record.setText("停止錄音")
+    set_status(self.status, "錄音中，請說話。最多 10 秒", "busy")
+    self.brain.launch(recorder)
+
+  def _on_recorded(self, clip):
+    set_status(self.status, "", "good")
+    self._set_clip(clip, "麥克風錄音")
+
+  def _record_over(self):
+    self._recorder = None
+    self.record.setText("用麥克風錄")
+
+  def _selected(self):
+    return self._clip.cut(self.start.value(), self.length.value())
+
+  def _listen(self):
+    output = io.BytesIO()
+    self._selected().wav(output)
+    self.brain.speech.play_audio(output.getvalue(), self.config["voice"]["volume"])
+
+  # ----------------- 下載 -----------------
+  def _download(self):
+    if self.brain.voice_download:
+      self.brain.voice_download.cancel()
+      return
+    self._follow(self.brain.install_voice())
+    set_status(self.status, "正在連線...可以關掉視窗，會繼續在背景下載。", "busy")
+    self._refresh()
+
+  def _follow(self, download):
+    download.progress.connect(self._on_progress)
+    download.failed.connect(lambda text: set_status(self.status, text, "bad"))
+    download.cancelled.connect(lambda: set_status(self.status, "已暫停，再按一次會從這裡繼續。", "busy"))
+    download.succeeded.connect(lambda: set_status(self.status, "下載完成，可以試聽了。", "good"))
+
+  def _on_progress(self, done, total):
+    self.bar.setValue(int(done * 1000 / total))
+    text = f"已下載 {done / 1e9:.2f}／{total / 1e9:.2f} GB" if done < total else "正在檢查檔案..."
+    set_status(self.status, text, "busy")
+
+  # ----------------- 使用 -----------------
+  def _service(self):
+    """選了 GPT-SoVITS 又還沒有這項服務時，順便新增。"""
+    service = self.config.tts_service(self.engines.currentData())
+    if not service:
+      service = tts.new_service("gptsovits")
+      self.config["tts_services"].append(service)
+      self.engines.setItemData(self.engines.currentIndex(), service["id"])
+      self.brain.save_soon()
+    return service
+
+  def _save_draft(self) -> bool:
+    if not self._draft:
+      try:
+        self._draft = recording.save(self._selected())
+      except (recording.RecordingError, OSError) as e:
+        set_status(self.status, str(e), "bad")
+        return False
+    return True
+
+  def _item(self) -> dict:
+    return {
+        "name": self.name.text().strip()[:60] or "我的音色",
+        "voice": self._draft,
+        "text": self.text.text().strip(),
+        "lang": self.language.currentData(),
+    }
+
+  def _preview(self):
+    if self._save_draft():
+      set_status(self.status, "正在產生語音，第一次會比較久...", "busy")
+      voice = self.config.voice(self.brain.folder)
+      voice["custom"] = self.config.custom_source(self._service(), self._item())
+      self.brain.speech.say(PREVIEW_LINE, voice, fallback=False)
+
+  def _use(self):
+    if self._save_draft():
+      self.service_id, self.imported = self._service()["id"], self._item()
+      self._draft = ""  # 已經交給音色清單
+      self.accept()
+
+  def _on_speech_failed(self, text):
+    set_status(self.status, text, "bad")
+
+  def _on_speech_started(self, _):
+    set_status(self.status, "播放中", "good")
+
+  def done(self, result):
+    if self._recorder:
+      self._recorder.recorded.disconnect(self._on_recorded)
+      self._recorder.finished.disconnect(self._record_over)
+      self._recorder.stop()
+    self.brain.speech.stop_speaking()
+    self._discard()
+    self.brain.speech.failed.disconnect(self._on_speech_failed)
+    self.brain.speech.started_speaking.disconnect(self._on_speech_started)
+    self.brain.voice_changed.disconnect(self._refresh)
     super().done(result)
 
 

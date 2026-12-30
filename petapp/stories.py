@@ -103,7 +103,7 @@ def clean_progress(raw) -> dict:
     for key in ("day", "told"):
       if isinstance(raw.get(key), str):
         progress[key] = raw[key]
-    if raw.get("id") in STORIES and isinstance(raw.get("part"), int):
+    if isinstance(raw.get("id"), str) and raw["id"] in STORIES and isinstance(raw.get("part"), int):
       progress["id"] = raw["id"]
       progress["part"] = max(0, min(raw["part"], len(STORIES[raw["id"]][4]) - 1))
     if isinstance(raw.get("done"), list):

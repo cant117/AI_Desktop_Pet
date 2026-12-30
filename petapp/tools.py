@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from PIL import ImageGrab
 import psutil
 
+from .diary import logical_day
 from .llm import LLMClient
 from .memory import REPEATS, first_due
 
@@ -114,6 +115,16 @@ _WANTS_ACTION = re.compile(
     r"提醒|叫我|叫醒|鬧鐘|打開|開啟|啟動|幫我開|專心|專注|番茄鐘|電量|電池|CPU|記憶體|電腦.*(?:卡|慢|狀態)",
     re.IGNORECASE,
 )
+_CLOCK = r"(?:\d{1,2}|[一二三四五六七八九十兩]{1,3}) ?(?:點|[:：]\d\d)"
+_WHEN = re.compile(_CLOCK + r"|(?:\d+|[一二三四五六七八九十兩半]+) ?個?半?(?:分鐘?|小時|鐘頭)[之以]?後")
+# 「幫我記得八點倒垃圾」是要提醒，「幫我記得我喜歡貓」只是要他記住，所以還要有時間
+_KEEP_IN_MIND = re.compile(
+    r"(?:[幫替]我|請[你妳]?|麻煩[你妳]?|要|^|[，,。 ])(?:記得|記住|記一下|記著|記下)|[別不]要?讓我忘|怕(?:我|自己)?會?忘"
+)
+_PAST = re.compile(r"昨|前[天晚]|上次|之前|以前|剛才|剛剛")
+_DAY_AHEAD = re.compile(
+    r"(大後|後|明)[天日早晚](?:[要請]|記得|提醒我|叫我)*(?:早上|上午|中午|下午|傍晚|晚上|凌晨|半夜)?的? ?" + _CLOCK
+)
 
 
 _WANTS_LOOK = re.compile(r"螢幕|畫面|我在(?:幹嘛|幹什麼|做什麼|看什麼|玩什麼)|look_at_screen")
@@ -128,7 +139,10 @@ TOOL_PICKER = (
 
 
 def wants_action(text: str) -> bool:
-  return bool(_WANTS_ACTION.search(text))
+  return bool(
+      _WANTS_ACTION.search(text)
+      or (_KEEP_IN_MIND.search(text) and _WHEN.search(text) and not _PAST.search(text))
+  )
 
 
 def wants_look(text: str) -> bool:
@@ -154,6 +168,12 @@ def spoken_weekdays(text: str) -> list:
   """主人說到星期幾，1 是週一、7 是週日。"""
   return ["一二三四五六日".find(day) + 1 or 7
           for day in re.findall(r"(?:週|周|星期|禮拜)([一二三四五六日天])", text)]
+
+
+def spoken_days_ahead(text: str) -> int:
+  """「明天晚上八點」是 1。「今晚八點提醒我帶明天的便當」是 0，明天要接著時間才算。"""
+  found = _DAY_AHEAD.search(text)
+  return {"明": 1, "後": 2, "大後": 3}[found[1]] if found else 0
 
 
 def wants_focus(text: str) -> bool:
@@ -346,6 +366,12 @@ class ToolRunner:
     if weekday and re.search(r"下個?(?:週|周|星期|禮拜)", self.request):
       if due.isocalendar()[:2] == datetime.now().isocalendar()[:2]:
         due += timedelta(days=7)
+    ahead = spoken_days_ahead(self.request)
+    if ahead and not repeat and not weekday:
+      now = datetime.now()
+      # 半夜還沒睡時說的「明天」，是指睡醒之後
+      day = logical_day(now) + timedelta(days=ahead)
+      due = max(due, datetime.combine(day, due.time()))
     self.reminders.add_at(content, due, repeat)
     label = f"（{REPEATS[repeat]}重複）" if repeat else ""
     day = "一二三四五六日"[due.weekday()]

@@ -1,0 +1,23 @@
+on_actions = {
+	# 每天由玩家的國家觸發一次。xy.1 的內容由程式改寫，用來傳命令和回報狀況
+	on_daily = {
+		effect = {
+			if = {
+				limit = { is_ai = no }
+				country_event = { id = xy.1 }
+			}
+		}
+	}
+	# ROOT 是投降的國家，FROM 是贏家
+	on_capitulation = {
+		effect = {
+			log = "XY|cap|[ROOT.GetTag]|[ROOT.GetName]|[FROM.GetTag]|[FROM.GetName]"
+		}
+	}
+	# ROOT 是攻方，FROM 是守方
+	on_war_relation_added = {
+		effect = {
+			log = "XY|war|[ROOT.GetTag]|[ROOT.GetName]|[FROM.GetTag]|[FROM.GetName]"
+		}
+	}
+}

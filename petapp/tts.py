@@ -12,7 +12,9 @@ from urllib.parse import parse_qs, quote, urlparse
 import edge_tts
 import requests
 
-from .config import decrypt_key, direct_local, is_local
+from . import local_voice
+from .config import LOCAL_SERVICE, LOCAL_VOICE, decrypt_key, direct_local, is_local, new_id
+from .errors import LLMError
 
 PROVIDERS = {
     "fish": {
@@ -39,6 +41,12 @@ PROVIDERS = {
         "base_url": "https://api.siliconflow.cn/v1",
         "models": ["FunAudioLLM/CosyVoice2-0.5B"],
     },
+    "gptsovits": {
+        "label": "GPT-SoVITS（自己電腦上架好的）",
+        "name": "GPT-SoVITS",
+        "base_url": "http://127.0.0.1:9880",
+        "models": [],
+    },
     "openai": {
         "label": "其他（OpenAI 相容格式，含本機服務）",
         "name": "自訂配音",
@@ -48,6 +56,9 @@ PROVIDERS = {
 }
 EDGE = "edge"  # 微軟免費音色，不需要新增服務
 EDGE_NAME = "微軟（免費）"
+
+SAMPLED = ("gptsovits", LOCAL_VOICE)  # 這兩種在自己的電腦上，照著一段錄音配音
+LANGUAGES = {"zh": "中文", "en": "英文", "ja": "日文", "ko": "韓文", "yue": "粵語"}
 
 MAX_AUDIO = 20 * 1024 * 1024
 TIMEOUT = (10, 60)
@@ -83,9 +94,23 @@ class TTSError(Exception):
   """可以直接顯示給使用者看的錯誤。"""
 
 
+def new_service(kind: str) -> dict:
+  preset = PROVIDERS[kind]
+  return {
+      "id": new_id(),
+      "name": preset["name"],
+      "kind": kind,
+      "base_url": preset["base_url"],
+      "model": next(iter(preset["models"]), ""),
+      "api_key": "",
+  }
+
+
 def service_name(services: list, service_id: str) -> str:
   if service_id == EDGE:
     return EDGE_NAME
+  if service_id == LOCAL_VOICE:
+    return LOCAL_SERVICE["name"]
   return next((s["name"] for s in services if s["id"] == service_id), "")
 
 
@@ -100,6 +125,8 @@ def _reason(response) -> str:
   detail = body.get("detail") or body.get("error") or body.get("message") or ""
   if isinstance(detail, dict):
     detail = detail.get("message") or detail.get("status") or ""
+  if body.get("Exception"):  # GPT-SoVITS 把真正的原因放在這裡
+    detail = f"{detail}：{body['Exception']}"
   return str(detail)[:160]
 
 
@@ -122,6 +149,8 @@ def _request(service: dict, method: str, path: str, **kwargs):
   except requests.Timeout as e:
     raise TTSError(f"{service['name']} 太久沒有回應") from e
   except requests.RequestException as e:
+    if service["kind"] == "gptsovits":
+      raise TTSError("連不上 GPT-SoVITS，請先啟動它的 api_v2.py，並確認網址和連接埠") from e
     hint = "，請確認本機服務已啟動" if is_local(base) else "，請檢查網路與 Base URL"
     raise TTSError(f"連不上 {service['name']}{hint}") from e
   if response.status_code == 200:
@@ -133,6 +162,8 @@ def _request(service: dict, method: str, path: str, **kwargs):
       404: "找不到這個音色或網址",
       429: "請求太頻繁或額度已用完",
   }
+  if service["kind"] == "gptsovits":
+    hints = {404: "網址不對，要啟動的是 api_v2.py", 400: "合成失敗"}
   hint = hints.get(response.status_code, f"服務回傳錯誤 {response.status_code}")
   reason = _reason(response)
   raise TTSError(f"{service['name']}：{hint}" + (f"（{reason}）" if reason else ""))
@@ -160,16 +191,24 @@ def _need_key(service: dict) -> None:
 # ----------------- 合成 -----------------
 def parallel_limit(service: dict) -> int:
   """同時合成幾句。Fish Audio 免費帳號可以同時 5 個請求，其他服務保守一點。"""
+  if service["kind"] in SAMPLED:
+    return 1  # 自己的電腦一次念一句最快
   return 4 if service["kind"] == "fish" else 2
 
 
 def supports_speed(service: dict) -> bool:
-  """Fish Audio 的免費模型不能調語速，帶著語速參數會被拒絕（錯誤 400）。"""
-  return not (service["kind"] == "fish" and service["model"].endswith("-free"))
+  """Fish Audio 的免費模型不能調語速，帶著語速參數會被拒絕（錯誤 400）。本機配音的模型也沒有語速。"""
+  return service["kind"] != LOCAL_VOICE and not (
+      service["kind"] == "fish" and service["model"].endswith("-free")
+  )
 
 
-def synthesize(service: dict, voice: str, text: str, rate: int) -> bytes:
-  """rate 是語速的百分比變化，例如 10 代表快 10%。"""
+def synthesize(service: dict, voice: str, text: str, rate: int, sample: dict = None) -> bytes:
+  """rate 是語速的百分比變化，例如 10 代表快 10%。sample 是用錄音做的音色才有的錄音資料。"""
+  if service["kind"] in SAMPLED:
+    if not sample:
+      raise TTSError("這個音色沒有錄音，請用「用錄音做音色」重新加入")
+    return _from_sample(service, sample, text, max(0.5, min(2.0, 1 + rate / 100)))
   _need_key(service)
   kind, model = service["kind"], service["model"]
   speed = 1 + rate / 100
@@ -213,6 +252,27 @@ def synthesize(service: dict, voice: str, text: str, rate: int) -> bytes:
   if not audio:
     raise TTSError(f"{service['name']} 沒有回傳聲音")
   return audio
+
+
+def _from_sample(service: dict, sample: dict, text: str, speed: float) -> bytes:
+  if service["kind"] == LOCAL_VOICE:
+    try:
+      return local_voice.engine.synthesize(sample["path"], text)
+    except LLMError as e:
+      raise TTSError(str(e)) from e
+  if not is_local(service["base_url"]):
+    raise TTSError("GPT-SoVITS 要和曉妤日記在同一台電腦，才讀得到你的錄音")
+  foreign = re.search(r"[\u3040-\u30ff\uac00-\ud7af]", text)
+  return _request(service, "POST", "/tts", json={
+      "text": text,
+      "text_lang": "auto" if foreign else "zh",  # zh 是中英混合
+      "ref_audio_path": sample["path"],
+      "prompt_text": sample["text"],
+      "prompt_lang": sample["lang"],
+      "text_split_method": "cut0",  # 送來時已經切成一句一句
+      "speed_factor": round(speed, 2),
+      "media_type": "wav",
+  }).content
 
 
 def download_sample(url: str) -> bytes:

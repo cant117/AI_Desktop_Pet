@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 
 from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QCursor, QGuiApplication, QIcon
@@ -84,7 +85,11 @@ class PetWindow(QWidget):
 
     self._track_timer = QTimer(self, interval=50)
     self._track_timer.timeout.connect(self._track_cursor)
-    self._track_timer.start()
+    self._last_cursor = None
+    self._moving_until = self._check_cover = 0
+    self._background = False
+    self._fullscreen = self._game_idle = False
+    self._check_fullscreen = 0
 
     self.apply_appearance()
     self._restore_position()
@@ -189,6 +194,7 @@ class PetWindow(QWidget):
   def _connect_brain(self):
     brain = self.brain
     brain.thinking.connect(self._on_thinking)
+    brain.history_cleared.connect(self._clear_chat)
     brain.partial.connect(self._on_partial)
     brain.replied.connect(self._on_reply)
     brain.failed.connect(self._on_failed)
@@ -261,6 +267,10 @@ class PetWindow(QWidget):
     return self.config.character(model)
 
   def _on_model_ready(self):
+    self._last_focus = None
+    self._js(f"setBackground({json.dumps(self._background)})")
+    self._game_idle = False
+    self._js("setGameIdle(false)")
     self._good_model = self._shown_model
     self.brain.model_loaded.emit()
 
@@ -384,6 +394,13 @@ class PetWindow(QWidget):
       self.bubble.hide()
       self._relayout()
 
+  def _clear_chat(self):
+    self._stop_pondering()
+    self._bubble_timer.stop()
+    self.bubble.clear()
+    self.bubble.hide()
+    self._relayout()
+
   def _on_partial(self, text: str):
     self._stop_pondering()
     self.say(text, hold=True)
@@ -432,6 +449,7 @@ class PetWindow(QWidget):
 
   def _on_sleep(self, sleeping: bool):
     self._js(f"setSleeping({json.dumps(sleeping)})")
+    self._last_focus = None
     if sleeping:
       self._bubble_timer.stop()
       self._hide_bubble()
@@ -456,12 +474,48 @@ class PetWindow(QWidget):
     self.mic_button.setChecked(True)  # 結束時由 listening_changed 還原
     self.brain.listen()
 
+  def hideEvent(self, event):
+    self._track_timer.stop()
+    super().hideEvent(event)
+
+  def showEvent(self, event):
+    super().showEvent(event)
+    self._check_cover = 0
+    self._last_cursor = None
+    self._track_timer.start(50)
+
   def _track_cursor(self):
     if not self.isVisible():
       return
+    now = time.monotonic()
+    if now >= self._check_cover:
+      if now >= self._check_fullscreen:
+        self._fullscreen = self.brain.is_fullscreen()
+        self._check_fullscreen = now + 1
+      handle = self.windowHandle()
+      covered = bool(handle and not handle.isExposed()) or (
+          not self.config["appearance"]["on_top"] and self._fullscreen
+      )
+      if covered != self._background:
+        self._background = covered
+        self._js(f"setBackground({json.dumps(covered)})")
+      self._check_cover = now + (0.25 if covered else 1)
     cursor = QCursor.pos()
     self._update_controls(cursor)
+    if cursor != self._last_cursor:
+      self._last_cursor = cursor
+      self._moving_until = now + 0.8
+    delay = 250 if self._background else 50 if now < self._moving_until else 80
+    if delay != self._track_timer.interval():
+      self._track_timer.setInterval(delay)
+    if self._background:
+      return
     origin = self.web.mapToGlobal(QPoint(0, 0))
+    far = not self.web.rect().adjusted(-60, -60, 60, 60).contains(cursor - origin)
+    game_idle = self._fullscreen and self.config["appearance"]["model"] == BUILTIN and far
+    if game_idle != self._game_idle:
+      self._game_idle = game_idle
+      self._js(f"setGameIdle({json.dumps(game_idle)})")
     x = (cursor.x() - origin.x() - self.web.width() / 2) / 320
     y = -(cursor.y() - origin.y() - self.web.height() * 0.35) / 320
     focus = (
@@ -537,6 +591,9 @@ class PetWindow(QWidget):
       self.input.clearFocus()
 
   def mouseMoveEvent(self, event):
+    if self._track_timer.interval() > 50:
+      self._check_cover = 0
+      self._track_cursor()
     if self._press_pos is None or not event.buttons() & Qt.MouseButton.LeftButton:
       return
     delta = event.globalPosition().toPoint() - self._press_pos

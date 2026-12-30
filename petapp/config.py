@@ -38,6 +38,11 @@ HTML_PATH = os.path.join(RESOURCE_DIR, "web", "index.html")
 
 CONFIG_VERSION = 2
 BUILTIN_CHARACTER = "builtin-cat"  # 內建角色，沒有匯入任何模型時使用
+SAMPLE_DIR = os.path.join(DATA_DIR, "voices")  # 使用者自己的錄音，用來做音色
+LOCAL_VOICE = "local"
+LOCAL_SERVICE = {  # 內建的本機配音，不用新增就能使用
+    "id": LOCAL_VOICE, "name": "本機配音", "kind": LOCAL_VOICE, "base_url": "", "model": "", "api_key": "",
+}
 CUSTOM_VOICE = "custom:"  # 聲音設定以此開頭時，代表使用匯入的音色
 # 聲音的調整值：音調（Hz）、語速（%）、少女感（%，把共鳴往上移，見 voice.brighten）
 TUNING = ("pitch", "rate", "tone")
@@ -136,7 +141,8 @@ DEFAULTS = {
         "volume": 100,
     },
     "tts_services": [],  # 雲端配音服務：{"id", "name", "kind", "base_url", "model", "api_key"}
-    "voices": [],  # 匯入的音色：{"id", "name", "service", "voice"}
+    # 匯入的音色：{"id", "name", "service", "voice"}。用錄音做的，voice 是錄音檔名，另有 "text" 和 "lang"
+    "voices": [],
     "appearance": {
         "model": "model",
         "size": 100,
@@ -218,13 +224,17 @@ def decrypt_key(stored: str) -> str:
 
 # ----------------- 檔案工具 -----------------
 def write_json(path: str, data) -> None:
+  write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def write_text_atomic(path: str, content: str) -> None:
   """先寫暫存檔再取代，避免中途當機留下空白檔案。"""
   fd, temp_path = tempfile.mkstemp(
       dir=os.path.dirname(path), prefix=".tmp_", suffix=".json"
   )
   try:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-      json.dump(data, f, ensure_ascii=False, indent=2)
+      f.write(content)
     os.replace(temp_path, path)
   except BaseException:
     if os.path.exists(temp_path):
@@ -236,7 +246,7 @@ def read_json(path: str, default):
   try:
     with open(path, "r", encoding="utf-8-sig") as f:
       return json.load(f)
-  except (OSError, ValueError):
+  except (OSError, ValueError, RecursionError):
     return default
 
 
@@ -285,10 +295,15 @@ class Config:
 
   def __init__(self, path: str = CONFIG_FILE, legacy_key_file: str = LEGACY_KEY_FILE):
     self.path = path
-    loaded = read_json(path, {})
-    if not isinstance(loaded, dict):
-      loaded = {}
+    loaded = read_json(path, None) if os.path.exists(path) else {}
+    if (not isinstance(loaded, dict) or not isinstance(loaded.get("version", 1), int)
+        or any(k in loaded and not isinstance(loaded[k], type(v))
+               for k, v in DEFAULTS.items() if isinstance(v, (dict, list)))):
+      raise OSError("設定檔 config.json 無法完整讀取。已保留原檔，請先確認檔案是否同步完成或從備份還原。")
     self.data = _merge(DEFAULTS, loaded)
+    if not loaded and not os.path.exists(legacy_key_file):
+      # 第一次試用先只顯示文字，由本人決定是否讓線上服務朗讀回覆。
+      self.data["voice"]["enabled"] = False
     if loaded and loaded.get("version", 1) < 2:
       self._split_by_character(loaded)
     if "profiles" not in loaded and (loaded or os.path.exists(legacy_key_file)):
@@ -400,18 +415,30 @@ class Config:
       elif item:
         service = self.tts_service(item["service"])
         if service:
-          voice["custom"] = {"service": dict(service), "voice": item["voice"]}
+          voice["custom"] = self.custom_source(service, item)
           # 音調與少女感只影響雲端失敗時的替代聲音
           voice.update(pitch=GIRL_TUNING["pitch"], tone=GIRL_TUNING["tone"])
     if voice["selected"] == DEFAULTS["voice"]["role"] and not any(k in own for k in TUNING):
       voice.update(GIRL_TUNING)
     return voice
 
+  @staticmethod
+  def custom_source(service: dict, item: dict) -> dict:
+    """合成這個音色需要的資料。"""
+    source = {"service": dict(service), "voice": item["voice"]}
+    if "text" in item:  # 用錄音做的音色
+      source["sample"] = {
+          "path": os.path.join(SAMPLE_DIR, item["voice"]), "text": item["text"], "lang": item["lang"],
+      }
+    return source
+
   def custom_voice(self, role: str):
     voice_id = role.removeprefix(CUSTOM_VOICE)
     return next((v for v in self.data["voices"] if v["id"] == voice_id), None)
 
   def tts_service(self, service_id: str):
+    if service_id == LOCAL_VOICE:
+      return LOCAL_SERVICE
     return next((s for s in self.data["tts_services"] if s["id"] == service_id), None)
 
   # ----------------- AI 服務 -----------------

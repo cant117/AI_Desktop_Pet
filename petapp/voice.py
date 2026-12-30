@@ -13,8 +13,10 @@ from PyQt6.QtCore import QThread, pyqtSignal
 import pygame
 import speech_recognition as sr
 
+from .config import LOCAL_VOICE
+from .local_voice import engine
 from .text import SentenceSplitter, delivery, speakable
-from .tts import TTSError, download_sample, parallel_limit, synthesize
+from .tts import SAMPLED, TTSError, download_sample, parallel_limit, synthesize
 
 MAX_SPOKEN = 220  # 太長的回覆念出來會很久，只念前面
 TOO_LONG = "後面有點長，我整理在聊天頁裡了。"
@@ -60,6 +62,7 @@ class Line:
 
   def __init__(self, make, workers: int):
     self.cancelled = False
+    self.notify = False  # 念不出來時要讓使用者知道
     self.ready = queue.Queue()  # 依播放順序排列，None 代表結束
     self._make = make
     self._limit = workers
@@ -129,7 +132,7 @@ class SpeechPlayer(QThread):
   started_speaking = pyqtSignal(list)  # 每一句開始時送出嘴型
   finished_speaking = pyqtSignal()
   failed = pyqtSignal(str)
-  fell_back = pyqtSignal(str)  # 雲端配音失敗，已改用微軟語音
+  fell_back = pyqtSignal(str)  # 選的聲音失敗，已改用微軟語音，或這段先不念
 
   def __init__(self):
     super().__init__()
@@ -145,7 +148,12 @@ class SpeechPlayer(QThread):
     voice = dict(voice)
     custom = voice.get("custom")
     workers = parallel_limit(custom["service"]) if custom else 2
-    return self._start(Line(lambda text: self._make(text, voice, fallback), workers), voice["volume"])
+    line = Line(lambda text: self._make(text, voice, fallback), workers)
+    if custom and custom["service"]["kind"] in SAMPLED:
+      line.notify = fallback
+      if custom["service"]["kind"] == LOCAL_VOICE:
+        engine.warm(custom["sample"]["path"])
+    return self._start(line, voice["volume"])
 
   def say(self, text: str, voice: dict, fallback: bool = True) -> None:
     if speakable(text):
@@ -154,6 +162,11 @@ class SpeechPlayer(QThread):
   def play_sample(self, url: str, volume: int) -> None:
     line = self._start(Line(lambda link: (download_sample(link), "", 0), 1), volume)
     line.add(url)
+    line.end()
+
+  def play_audio(self, audio: bytes, volume: int) -> None:
+    line = self._start(Line(lambda _: (audio, "", 0), 1), volume)
+    line.add("")
     line.end()
 
   def _start(self, line: Line, volume: int) -> Line:
@@ -206,7 +219,7 @@ class SpeechPlayer(QThread):
       if clip.warning:
         self.fell_back.emit(clip.warning)
       if clip.error:
-        self.failed.emit(clip.error)
+        (self.fell_back if line.notify else self.failed).emit(clip.error)
         return
       # 等下一句合成的時間也算在停頓裡，網路慢的時候才不會停太久
       while not line.cancelled and time.monotonic() < resume_at:
@@ -230,9 +243,10 @@ class SpeechPlayer(QThread):
           self._cache.move_to_end(key)
           return self._cache[key], "", 0
       try:
-        audio = synthesize(service, custom["voice"], text, rate)
+        audio = synthesize(service, custom["voice"], text, rate, custom.get("sample"))
       except TTSError as e:
-        if not fallback:
+        # 選擇在自己電腦上配音的人，不能沒說一聲就把文字傳給微軟
+        if not fallback or service["kind"] in SAMPLED:
           raise
         voice["custom"] = None  # 這段話剩下的句子直接用內建聲音，不再等一次失敗
         warning = f"{e}。先用內建聲音代替"

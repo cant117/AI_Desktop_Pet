@@ -1,0 +1,176 @@
+# 她的國家有 xy_hers 標記。命令只是切換標記，方針本身寫在這裡，讀舊存檔也不會重複疊加
+
+xy_attack = {
+	allowed = { always = yes }
+	enable = { has_country_flag = xy_hers }
+	abort_when_not_enabled = yes
+	ai_strategy = {
+		type = front_control
+		country_trigger = { has_country_flag = xy_attack }
+		priority = 5000
+		ordertype = front
+		execution_type = rush
+		execute_order = yes
+		manual_attack = yes
+	}
+	ai_strategy = {
+		type = front_unit_request
+		country_trigger = { has_country_flag = xy_attack }
+		value = 150
+	}
+	ai_strategy = {
+		type = invasion_unit_request
+		country_trigger = { has_country_flag = xy_attack }
+		value = 100
+	}
+}
+
+xy_hold = {
+	allowed = { always = yes }
+	enable = { has_country_flag = xy_hers }
+	abort_when_not_enabled = yes
+	ai_strategy = {
+		type = front_control
+		country_trigger = { has_country_flag = xy_hold }
+		priority = 6000
+		ordertype = front
+		execution_type = careful
+		execute_order = no
+		manual_attack = no
+	}
+}
+
+xy_hold_all = {
+	allowed = { always = yes }
+	enable = { has_country_flag = xy_hold_all }
+	abort_when_not_enabled = yes
+	ai_strategy = {
+		type = front_control
+		country_trigger = { always = yes }
+		priority = 4000
+		ordertype = front
+		execution_type = careful
+		execute_order = no
+		manual_attack = no
+	}
+}
+
+xy_make_army = {
+	allowed = { always = yes }
+	enable = { has_country_flag = xy_make_army }
+	abort_when_not_enabled = yes
+	ai_strategy = {
+		type = equipment_production_factor
+		id = infantry
+		value = 100
+	}
+	ai_strategy = {
+		type = equipment_production_factor
+		id = artillery
+		value = 100
+	}
+	ai_strategy = {
+		type = equipment_production_factor
+		id = support
+		value = 50
+	}
+	ai_strategy = {
+		type = role_ratio
+		id = infantry
+		value = 50
+	}
+}
+
+xy_make_tank = {
+	allowed = { always = yes }
+	enable = { has_country_flag = xy_make_tank }
+	abort_when_not_enabled = yes
+	ai_strategy = {
+		type = equipment_production_factor
+		id = armor
+		value = 300
+	}
+	ai_strategy = {
+		type = equipment_production_factor
+		id = motorized
+		value = 100
+	}
+	ai_strategy = {
+		type = equipment_production_min_factories
+		id = armor
+		value = 4
+	}
+	ai_strategy = {
+		type = role_ratio
+		id = armor
+		value = 60
+	}
+}
+
+xy_make_air = {
+	allowed = { always = yes }
+	enable = { has_country_flag = xy_make_air }
+	abort_when_not_enabled = yes
+	ai_strategy = {
+		type = equipment_production_factor
+		id = fighter
+		value = 300
+	}
+	ai_strategy = {
+		type = equipment_production_factor
+		id = cas
+		value = 200
+	}
+	ai_strategy = {
+		type = equipment_production_min_factories
+		id = fighter
+		value = 5
+	}
+	ai_strategy = {
+		type = equipment_production_min_factories
+		id = cas
+		value = 3
+	}
+}
+
+xy_make_navy = {
+	allowed = { always = yes }
+	enable = { has_country_flag = xy_make_navy }
+	abort_when_not_enabled = yes
+	ai_strategy = {
+		type = build_building
+		id = dockyard
+		value = 150
+	}
+	ai_strategy = {
+		type = unit_ratio
+		id = screen_ship
+		value = 60
+	}
+	ai_strategy = {
+		type = unit_ratio
+		id = submarine
+		value = 60
+	}
+	ai_strategy = {
+		type = unit_ratio
+		id = capital_ship
+		value = 40
+	}
+}
+
+xy_make_factory = {
+	allowed = { always = yes }
+	enable = { has_country_flag = xy_make_factory }
+	abort_when_not_enabled = yes
+	ai_strategy = {
+		type = build_building
+		id = arms_factory
+		value = 200
+	}
+	ai_strategy = {
+		type = build_building
+		id = industrial_complex
+		value = 150
+	}
+}

@@ -17,7 +17,29 @@ from petapp.brain import Brain
 from petapp.config import Config
 from petapp.panel import ControlPanel
 from petapp.pet_window import PetWindow
+from petapp.state import StateStore
 from petapp.system import GlobalHotkey, announce_running, refresh_autostart
+
+
+def open_states() -> StateStore | None:
+  states = StateStore()
+  if not states.needs_recovery:
+    return states
+  if states.recovery_data() is None:
+    raise OSError("記憶檔 character_data.json 讀取失敗，也找不到完整備份。\n"
+                  "已停止啟動以保留原檔，請確認檔案同步完成，或在程式關閉時從自己的備份還原。")
+  answer = QMessageBox.question(
+      None, "復原角色記憶",
+      "找不到記憶主檔或內容不完整。要使用本機備份復原所有角色嗎？\n\n"
+      "備份可能缺少最近的變更。若原檔還在，會另存一份再復原。\n選「否」會結束程式，不會改動檔案。",
+      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+  )
+  if answer != QMessageBox.StandardButton.Yes:
+    return None
+  original = states.recover()
+  if original:
+    QMessageBox.information(None, "已復原記憶", f"原檔保存在下列位置，可能含私人內容，請勿公開。\n{original}")
+  return states
 
 
 def main() -> int:
@@ -35,8 +57,15 @@ def main() -> int:
 
   if getattr(sys, "frozen", False):
     refresh_autostart()
-  config = Config()
-  brain = Brain(config)
+  try:
+    states = open_states()
+    if states is None:
+      return 0
+    config = Config()
+  except OSError as exc:
+    QMessageBox.critical(None, APP_NAME, str(exc))
+    return 1
+  brain = Brain(config, states=states)
   pet = PetWindow(brain)
   hotkey = GlobalHotkey(app, pet.summon)
 
