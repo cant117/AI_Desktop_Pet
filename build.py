@@ -32,7 +32,7 @@ RESOURCES = [
 FORBIDDEN_NAMES = {
     "config.json", "key.txt", "api_key.txt", "memory.json", "reminders.json", "character_data.json", "pet.png",
 }
-FORBIDDEN_TYPES = (".moc3", ".model3.json", ".exp3.json", ".motion3.json", ".wav")
+FORBIDDEN_TYPES = (".moc3", ".model3.json", ".exp3.json", ".motion3.json", ".wav", ".bak", ".onnx")
 
 GUIDE = """曉妤日記
 
@@ -43,9 +43,11 @@ GUIDE = """曉妤日記
    以前用 ZIP 或舊版「AI 桌寵」的話，裝好後舊的程式資料夾可以刪除。
 2. 安裝時勾選「自動下載內建大腦」，打開後就會自己下載，好了就能聊天，不用註冊也不用金鑰。
    沒有勾選的話，第一次啟動會問你要怎麼聊天，也可以在那時下載（約 3 GB）。
-   也可以貼上免費金鑰，或使用自己的 API、Ollama。
+   也可以用 Groq 聊天（貼上自己的免費金鑰），或使用自己的 API、Ollama。
 3. 想換角色，到「Live2D 角色」匯入你有權使用的模型。匯入的模型需要網路才能顯示，內建角色不用。
-4. 想換聲音，到「語音」按「匯入音色」。微軟音色免費，其他雲端配音需要自己的金鑰。
+4. 初次使用預設只顯示文字。到「語音」開啟朗讀後，回覆會傳給微軟或你選擇的配音服務。
+   想用自己的聲音，按「用錄音做音色」，選一段 3 到 10 秒的錄音。可以下載本機配音（約 1.5 GB），
+   也可以接你已經架好的 GPT-SoVITS，兩種都在你的電腦上配音。請只用自己的聲音，或主人同意的聲音。
 5. 想改他的個性，到「角色人設」。同一頁的「你和他的關係」可以選妹妹、家人、朋友或戀人，
    都有寫好的內容，可以直接用，也可以自己改。「戀人」只能給基本資料寫明滿 18 歲的角色，內建的曉妤不能選。
 6. 右鍵點他可以打開聊天視窗、下五子棋、播放陪讀聲音。你的生日可以在「互動與作息」填。
@@ -53,7 +55,7 @@ GUIDE = """曉妤日記
 
 Windows 可能會顯示「已保護您的電腦」，這是因為程式沒有購買數位簽章。
 設定、金鑰（已加密）、記憶和日記存在 %APPDATA%\\AI_Desktop_Pet，刪除該資料夾就會全部清除。
-內建大腦的檔案在 %LOCALAPPDATA%\\AI_Desktop_Pet，可以在「API 連線」按「刪除檔案」移除。
+內建大腦和本機配音的檔案在 %LOCALAPPDATA%\\AI_Desktop_Pet，可以分別在「API 連線」和「語音」刪除。
 移除：用安裝檔裝的，到 Windows 設定的「已安裝的應用程式」移除，設定、記憶和日記會保留。
 用 ZIP 的，先關閉開機自動啟動，再刪除資料夾。
 
@@ -68,6 +70,19 @@ def find_inno() -> str:
     if path.is_file():
       return str(path)
   raise SystemExit("找不到 Inno Setup 6，請先安裝：winget install JRSoftware.InnoSetup")
+
+
+def trim(app: Path) -> None:
+  """刪掉程式用不到的大型檔案：網頁除錯資源、離線辨識模型、其他系統的執行檔。"""
+  for unused in (
+      *app.rglob("*.debug.pak"),
+      *app.rglob("*devtools_resources.pak"),
+      *app.rglob("pocketsphinx-data"),
+      *app.rglob("flac-linux*"),
+      *app.rglob("flac-mac"),
+      *app.rglob("sherpa-onnx-c*-api.lib"),
+  ):
+    shutil.rmtree(unused) if unused.is_dir() else unused.unlink()
 
 
 def main() -> None:
@@ -85,15 +100,7 @@ def main() -> None:
     PyInstaller.__main__.run(arguments)
 
     app = Path(temp, "dist", NAME)
-    # 程式用不到的大型檔案：網頁除錯資源、離線語音模型、其他系統的執行檔
-    for unused in (
-        *app.rglob("*.debug.pak"),
-        *app.rglob("*devtools_resources.pak"),
-        *app.rglob("pocketsphinx-data"),
-        *app.rglob("flac-linux*"),
-        *app.rglob("flac-mac"),
-    ):
-      shutil.rmtree(unused) if unused.is_dir() else unused.unlink()
+    trim(app)
     (app / "使用說明.txt").write_text(GUIDE, encoding="utf-8-sig")
     shutil.copyfile(ROOT / "LICENSE", app / "LICENSE.txt")
     files = [f for f in app.rglob("*") if f.is_file()]

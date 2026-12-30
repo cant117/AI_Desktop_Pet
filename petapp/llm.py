@@ -26,6 +26,7 @@ THINKING_HEADROOM = 2048
 OLLAMA_PORT = 11434
 OLLAMA_CONTEXTS = (8192, 16384, 32768)  # 挑裝得下的最小值，越大越吃顯示卡記憶體
 OLLAMA_KEEP_ALIVE = "15m"  # 聊天中間停一下，不用重新載入模型
+RECALL_TIMEOUT = 4
 
 # 記住各模型不接受的參數，之後就不必每次都先失敗一次
 _quirks: dict = {}
@@ -83,8 +84,10 @@ class LLMClient:
     self.api_key = decrypt_key(profile.get("api_key", ""))
     self.base_url = self._normalize_url(profile.get("base_url", ""))
     self._builtin = self.model if is_builtin(profile) else ""
+    self._local = runs_locally(profile)
     self._cancelled = False
     self._response = None
+    self._short = False
 
   def _normalize_url(self, url: str) -> str:
     url = direct_local(url.strip().rstrip("/"))
@@ -152,6 +155,40 @@ class LLMClient:
     turn = self._complete(system, wire, 200, 0, tools, True, None)
     return [(call["name"], _parse_args(call["args"])) for call in turn["calls"]]
 
+  def match_chat_context(self, system: str, messages: list, max_tokens: int, tools) -> None:
+    """短請求也沿用正式聊天預估的上下文大小，避免 Ollama 來回調整配置。"""
+    if self.kind == "ollama":
+      chat = self._ollama_payload(system, messages, max_tokens, 0, tools)
+      self.extra["options"] = {**(self.extra.get("options") or {}), "num_ctx": chat["options"]["num_ctx"]}
+
+  def keywords(self, query: str) -> str:
+    system = "把問題改寫成日記可能出現的六到十個繁體中文關鍵詞，包含同義詞、下位詞、相關動作。只列詞，用頓號分隔，不回答問題。"
+    return self._short_request(system, query[:240], 40)
+
+  def pick_diary(self, query: str, listing: str) -> str:
+    if not self._local:
+      raise LLMError("只允許本機模型挑選日記")
+    system = (
+        "你負責從日記清單裡找出和問題有關的項目。問題裡的「我」就是日記裡的主人。"
+        "用詞不一定相同，要看意思，例如問「交通工具」，「買了機車」就有關。"
+        "只輸出最有關的編號，最多 3 個，用逗號分隔。完全沒有相關的就輸出 0。"
+    )
+    return self._short_request(system, f"日記清單：\n{listing}\n\n問題：{query}\n有關的編號：", 16)
+
+  def _short_request(self, system: str, text: str, limit: int) -> str:
+    self._check_ready()
+    wire = [{"role": "user", "content": text}]
+    body = self._build_payload(system, wire, limit, 0, None, False)
+    if self.kind == "ollama":
+      body["options"].update(num_predict=limit, temperature=0)
+    else:
+      body.update(max_tokens=limit, temperature=0)
+    self._short = True
+    try:
+      return self._request(body, None)["text"]
+    finally:
+      self._short = False
+
   def warm_up(self, system: str, tools: list) -> None:
     """讓本機的模型先載入並讀完固定的提示，之後第一句話才不用等。"""
     wire = [{"role": "user", "content": "嗨"}]
@@ -201,7 +238,7 @@ class LLMClient:
           headers=self._headers(),
           json=payload,
           stream=payload is not None,
-          timeout=(
+          timeout=RECALL_TIMEOUT if self._short else (
               CONNECT_TIMEOUT,
               LOCAL_READ_TIMEOUT if is_local(self.base_url) else READ_TIMEOUT,
           ),
@@ -343,7 +380,7 @@ class LLMClient:
       if on_text:
         on_text(text)
 
-    for _ in range(5):
+    for _ in range(1 if self._short else 5):
       body = self._apply_quirks(payload)
       response = self._http("POST", self._chat_path, body)
       self._response = response
@@ -355,7 +392,7 @@ class LLMClient:
             return self._read_ollama(response, on_text and show)
           return self._read_openai(response, on_text and show)
         detail = _error_detail(response)
-        if response.status_code in (400, 422) and self._learn_quirk(detail, body):
+        if not self._short and response.status_code in (400, 422) and self._learn_quirk(detail, body):
           continue
         raise LLMError(_friendly_error(response.status_code, detail))
       except LLMError as e:

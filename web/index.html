@@ -53,6 +53,8 @@
     let sleeping = false;
     let eyesOpen = 1; // 1 睜開、0 閉上，睡著與醒來時平滑變化
     let speech = null; // { levels, startedAt }
+    let background = false;
+    let frameRate = 30;
 
     const MOUTH_STEP_MS = 50;
     // 預設構圖：模型高度為畫面的 1.3 倍，頭頂貼近上緣。
@@ -61,10 +63,23 @@
     const TOP = 0.015;
 
     function setFps(fps) {
+      frameRate = fps;
       BuiltinCharacter.setFps(fps);
-      if (!window.PIXI) return; // 沒有網路時仍可使用內建角色
-      PIXI.Ticker.shared.maxFPS = fps;
-      if (app) app.ticker.maxFPS = fps;
+      if (!app) return;
+      // 自備模型有自己的待機動作與物理，只有退到背景才限制更新。
+      const limit = background ? Math.min(10, fps) : fps;
+      PIXI.Ticker.shared.maxFPS = limit;
+      app.ticker.maxFPS = limit;
+    }
+
+    function setGameIdle(value) {
+      BuiltinCharacter.setGameIdle(value);
+    }
+
+    function setBackground(value) {
+      background = value;
+      BuiltinCharacter.setBackground(value);
+      setFps(frameRate);
     }
 
     function ensureApp() {
@@ -75,6 +90,7 @@
         autoDensity: true,
         antialias: true,
         resolution: window.devicePixelRatio || 1,
+        autoStart: false,
         resizeTo: window
       });
       window.addEventListener('resize', () => requestAnimationFrame(fitModel));
@@ -85,6 +101,10 @@
       const token = ++loadToken;
       if (nextConfig.builtin) {
         removeModel();
+        if (app) {
+          app.stop();
+          app.view.style.display = 'none';
+        }
         config = nextConfig;
         BuiltinCharacter.show(true);
         fitModel();
@@ -112,6 +132,8 @@
         internal.on('beforeModelUpdate', applyFace);
         app.stage.addChild(model);
         fitModel();
+        app.view.style.display = 'block';
+        app.start();
         console.log('[Live2D] ready ' + config.settings.url);
       } catch (err) {
         if (token !== loadToken) return;
@@ -218,10 +240,12 @@
 
     /** levels：每 50 毫秒一格的音量 */
     function startSpeaking(levels) {
+      BuiltinCharacter.setSpeaking(true);
       speech = { levels: levels, startedAt: performance.now() };
     }
 
     function stopSpeaking() {
+      BuiltinCharacter.setSpeaking(false);
       speech = null;
     }
 

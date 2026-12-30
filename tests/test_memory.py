@@ -3,11 +3,14 @@
 from datetime import date, timedelta
 import json
 import os
+from pathlib import Path
 import tempfile
 import unittest
 
 from petapp import companion, diary
-from petapp.memory import check_changes, diary_prompt, memory_prompt, merge_memory, select_memory, update_stats
+from petapp.memory import (
+    check_changes, diary_prompt, format_memory, memory_prompt, merge_memory, note_facts, select_memory, update_stats,
+)
 from petapp.state import StateStore
 
 
@@ -18,7 +21,264 @@ def turn(text):
   return ["2026-12-29T10:00:00", text, "角色猜測喜歡芒果"]
 
 
+def matching(data, today, query, stats=None):
+  return format_memory(select_memory(data, today, query, stats, related_only=True), today, stats)
+
+
+def recalled(*args, **kwargs):
+  return "\n".join(s for _, s in diary.recall_rows(*args, **kwargs, notes=False))
+
+
 class MemoryTests(unittest.TestCase):
+  def test_diary_batches(self):
+    old = "[08:00] 主人說「" + "青" * 75 + "」"
+    book = {"2023-01-01": old, "2025-01-01": "[19:00] 主人說「剪紙」\n剪紙"}
+    listing, rows = next(diary.diary_batches(book, []))
+    self.assertEqual(listing, "1. 剪紙\n2. " + "青" * 60)
+    self.assertEqual(rows[1], ("2023-01-01", old))
+    for length in (0, 60):
+      more = {(DAY - timedelta(days=i)).isoformat(): str(i) + "乙" * length for i in range(400)}
+      more.update(book)
+      batches = list(diary.diary_batches(more, [("2023-01-01", old)]))
+      self.assertEqual(len(batches), 2)
+      self.assertEqual(batches[0][1][-1], ("2023-01-01", old))
+      self.assertEqual(batches[0][1][0][0], DAY.isoformat())
+      self.assertFalse(set(batches[0][1]) & set(batches[1][1]))
+      for listing, rows in batches:
+        self.assertLessEqual(len(listing), 3500)
+        self.assertLessEqual(len(rows), 160)
+        if not length:
+          self.assertEqual(len(rows), 160)
+        self.assertEqual(len(listing.splitlines()), len(rows))
+        self.assertTrue(listing.startswith("1. "))
+    rows = list(enumerate("甲乙丙丁"))
+    self.assertEqual(diary.picked_rows(" 3，1, 1,99, 4,2 ", rows), [rows[2], rows[0], rows[3]])
+    self.assertEqual(diary.picked_rows("0", rows), [])
+    with self.assertRaises(ValueError):
+      diary.picked_rows("我選 2，其他都錯", rows)
+
+  def test_owner_questions_and_other_intents(self):
+    groups = {
+        "主人": [
+            "我原先從事哪一行", "你還記得我小時候最愛什麼嗎", "我的暱稱是什麼？", "我平常都幾點起床",
+            "我喜歡哪一種茶", "我上次送誰禮物", "我討厭吃什麼？", "我存錢想買什麼", "我在哪裡上班",
+            "我的歌單裡有誰", "我曾去過冰島幾次", "你知道我生日嗎？",
+            "上星期三聊了什麼？", "十天前做了什麼？", "去年八月在做什麼，我忘了", "12月7日去了哪裡？",
+        ],
+        "關係與物品": [
+            "我阿公住哪", "我室友是誰", "我的相機是哪一款", "那台錄音機多少錢", "我的兔子叫什麼",
+            "爸爸上次住院幾天", "我家的鸚鵡幾歲", "妹妹在哪裡念書", "那件外套誰送的？", "寵物叫什麼名字？",
+        ],
+        "閒聊": [
+            "早安呀", "我今天好睏", "哈囉在嗎", "哈哈哈好可愛", "我回來了", "今天天氣如何？",
+            "最近好嗎", "一起聊天吧", "是不是快下雨了？", "為什麼天空是藍色的？", "我剛吃完飯",
+            "我想問今天星期幾", "告訴我地球有多大？", "我想知道海水為什麼是鹹的？",
+        ],
+        "命令": [
+            "幫我開記事本", "提醒我十一點起床", "你能幫我看螢幕嗎", "教我怎麼煮麵", "請你替我關燈",
+            "可以幫我設鬧鐘嗎", "打開我上次的網頁", "你還記得要提醒我嗎", "幫我查一下車票多少錢", "陪我玩遊戲嗎",
+        ],
+        "角色": [
+            "妳叫什麼名字", "你生日是幾號", "妳自己喜歡吃什麼", "你記得你的生日嗎", "你今天去了哪裡",
+            "妳昨天在做什麼", "妳喜歡我嗎", "你小時候的夢想是什麼", "告訴我你的興趣是什麼", "你平常幾點睡",
+        ],
+        "意見": [
+            "晚餐要吃什麼好呢", "我該買哪一台", "我適合什麼髮型？", "你覺得我穿這件好看嗎", "我應該怎麼準備面試",
+            "幫我推薦一本書", "我能不能去露營", "我要不要換工作", "我好緊張怎麼辦", "你建議我學哪一種樂器",
+        ],
+    }
+    for kind, sentences in groups.items():
+      self.assertGreaterEqual(len(sentences), 10)
+      for text in sentences:
+        with self.subTest(kind=kind, text=text):
+          self.assertEqual(diary.asks_owner(text), kind in ("主人", "關係與物品"))
+
+  def test_compact_impressions_keep_whole_items(self):
+    groups = {field: [f"{label}{i}號" + "甲" * 42 for i in range(8)]
+              for field, label in zip(("profile", "habits", "games", "notes"), "人事物時")}
+    kept = [s for _, s in note_facts(groups, "我記得什麼？", {})]
+    self.assertLessEqual(sum(map(len, kept)), 600)
+    for items in groups.values():
+      self.assertIn(items[0], kept)
+    self.assertTrue(set(kept) <= {s for items in groups.values() for s in items})
+
+  def test_note_facts_global_budget(self):
+    items = [str(i).zfill(2) + "山" * 28 for i in range(20)]
+    data = {"notes": items[:], "games": [items[0]]}
+    self.assertEqual([s for _, s in note_facts(data, "我住哪？", {})], items)
+    data["notes"].append("我住在東石")
+    result = [s for _, s in note_facts(data, "我住哪？", {})]
+    self.assertEqual(result[0], "我住在東石")
+    self.assertLessEqual(sum(map(len, result)), 600)
+    self.assertEqual(len(result), 20)
+    self.assertTrue(set(result) <= set(data["notes"]))
+    self.assertEqual(data["notes"][:20], items)
+
+  def test_note_conflicts_and_duplicates(self):
+    book = {"2026-11-01": "[8:05] 主人說「我住在彰化」",
+            "2026-12-27": "[09:05] 我喜歡吃芋頭\n[21:30] 我不喜歡吃芋頭"}
+    facts = [("2026-12-01", "住在竹東"), ("2026-11-01", "我住在彰化"),
+             ("2026-11-10", "最近改喝鮮奶"), ("2026-09-13", "習慣喝豆漿"), ("", "媽媽喜歡吃芋頭")]
+    rows = list(reversed(diary._parts(book)))
+    notes = diary.Notes(facts, rows, [], 6)
+    prompt = notes.prompt("我住哪？", DAY, book, rows[:1])
+    self.assertEqual(prompt.count("彰化"), 1)
+    self.assertEqual(prompt.count("我不喜歡吃芋頭"), 1)
+    self.assertIn("- 58 天前，主人說「我住在彰化」（之前）\n", prompt)
+    self.assertIn("- 前天，我喜歡吃芋頭（之前）\n", prompt)
+    self.assertIn("- 媽媽喜歡吃芋頭\n", prompt)
+    self.assertIn("- 習慣喝豆漿（之前）\n", prompt)
+    self.assertEqual(prompt.count("（之前）"), 3)
+    for old, new in (("彰化", "竹東"), ("我喜歡吃芋頭", "我不喜歡吃芋頭"), ("豆漿", "鮮奶")):
+      self.assertLess(prompt.index(old), prompt.index(new))
+    self.assertIn("[8:05]", book["2026-11-01"])
+
+  def test_note_order_by_person_and_elapsed_time(self):
+    self.assertTrue(diary.asks_owner("我多久前參加過茶會"))
+    self.assertTrue(diary.asks_owner("上一句講了什麼"))
+    self.assertTrue(diary.just_said("我方才提了誰？"))
+    self.assertFalse(diary.just_said("昨天我說過什麼？"))
+    book = {"2026-09-01": "我與阿山冷戰了", "2026-11-03": "我與曉梅和好了",
+            "2026-12-29": "我與阿山和解了"}
+    notes = diary.Notes([], list(reversed(diary._parts(book))), [], 4)
+    prompt = notes.prompt("我上次和誰和好？", DAY, book)
+    self.assertIn("- 119 天前，我與阿山冷戰了（之前）\n", prompt)
+    self.assertIn("- 今天，我與阿山和解了\n", prompt)
+    self.assertIn("我與曉梅和好了\n", prompt)
+    self.assertLess(prompt.index("冷戰"), prompt.index("和解"))
+    self.assertEqual(prompt.count("（之前）"), 1)
+
+  def test_keyword_dates_people_and_ranking(self):
+    journal = {"2026-12-27": "爸爸在果園收成草莓",
+               "2026-12-28": "爸爸摘了草莓\n媽媽在果園收成草莓\n爸爸在果園採草莓\n爸爸在果園跑步"}
+    words = "採摘、草莓、果園、收成"
+    result = diary.keyword_row(journal, words, "我爸昨天做了什麼？", DAY)[1]
+    self.assertIn("採草莓", result)
+    self.assertNotIn("收成", result)
+    self.assertNotIn("跑步", result)
+    self.assertFalse(diary.keyword_row(journal, words, "哥哥昨天做了什麼？", DAY))
+    journal = {"2026-12-28": "主人買了 skylark"}
+    self.assertFalse(diary.keyword_row(journal, "sky", "我買了什麼？", DAY))
+    self.assertIn("skylark", diary.keyword_row(journal, "Skylark", "我買了什麼？", DAY)[1])
+
+  def test_rephrased_questions(self):
+    # 共用同一本虛構日記，類似的人物、物品、地點會互相干擾。
+    examples = [
+        ("父親的嗜好是什麼？", "我爸愛種蘭花", "蘭花"),
+        ("我媽上次在哪動手術？", "母親去仁和診所開刀", "仁和"),
+        ("我姐的暱稱是什麼？", "姊姊的小名是米粒", "米粒"),
+        ("我祖父叫什麼？", "阿公名叫正平", "正平"),
+        ("上司在哪裡就讀？", "老闆在竹山高中念書", "竹山"),
+        ("我的死黨住哪？", "好友搬到花蓮", "花蓮"),
+        ("我的自行車在哪裡失竊？", "單車在車站被偷走", "車站"),
+        ("摩托車的售價呢？", "買機車花了六萬", "六萬"),
+        ("求職那次穿什麼？", "穿米色外套去面試", "米色"),
+        ("我的測驗分數呢？", "期中考拿九十六分", "九十六"),
+        ("海岸拍過什麼？", "沙灘拍到螃蟹", "螃蟹"),
+        ("我忌口的食物有哪些？", "我對奇異果過敏", "奇異果"),
+        ("我之前在憂慮什麼？", "我焦慮下學期的學費", "學費"),
+        ("什麼事讓我沮喪？", "因為落選很難過", "落選"),
+        ("我厭惡什麼味道？", "我不喜歡八角的氣味", "八角"),
+        ("我通常幾點就寢？", "我凌晨兩點才睡", "兩點"),
+        ("我遺失的是什麼？", "我弄丟了門禁卡", "門禁卡"),
+        ("上次度假去了哪？", "去馬祖旅行", "馬祖"),
+        ("我在哪跑步？", "河堤晨跑一小時", "河堤"),
+        ("你記得我學的樂器嗎？", "週三上長笛課", "長笛"),
+        ("我偏好哪種曲風？", "我愛古典樂", "古典"),
+        ("我做過什麼甜食？", "第一次烤檸檬蛋糕", "檸檬"),
+        ("我平常靠什麼鍛鍊？", "我每天游泳二十分鐘", "游泳"),
+        ("我的毛孩叫什麼？", "鸚鵡叫綠豆", "綠豆"),
+        ("我的掌機多少錢？", "SteamDeck 花了兩萬", "兩萬"),
+        ("我為何畏懼犬類？", "我曾被野狗追到水溝旁", "水溝"),
+    ]
+    book = {(DAY - timedelta(days=i)).isoformat(): part for i, (_, part, _) in enumerate(examples)}
+    for question, _, answer in examples:
+      with self.subTest(question=question):
+        self.assertIn(answer, diary.search(book, question)[0][1])
+        self.assertIn(answer, recalled(book, question, DAY))
+
+  def test_reject_wrong_subject_and_partial_match(self):
+    items = ["朋友的生日是4月5日", "弟弟名字叫小武", "我爸住在基隆", "貓叫阿白",
+             "我買了新桌子花了八百塊", "喜歡玩 Minecraft", "媽媽對蝦過敏"]
+    book = {"2026-12-20": "\n".join(items)}
+    for question in ("我的生日是幾月幾號？", "我姊叫什麼名字？", "我的狗叫什麼？",
+                     "我的吉他多少錢？", "記得 Mine 嗎？", "我的護照號碼是多少？", "我對蝦過敏嗎？"):
+      with self.subTest(question=question):
+        self.assertEqual(recalled(book, question, DAY), "")
+        self.assertEqual(matching({"profile": items}, DAY, question), "")
+        self.assertIn("真的沒寫才說不記得，不能猜", diary.Notes([], [], [], 6).prompt(question, DAY, {}))
+    self.assertIn("小武", recalled(book, "我弟叫什麼？", DAY))
+    self.assertNotIn("小武", recalled(book, "我父親在哪居住？", DAY))
+    self.assertFalse(diary.is_grounded("我喜歡單車", "我喜歡自行車"))
+
+  def test_time_scope_and_index_edits(self):
+    self.assertIsNone(diary.mentioned_days("比分是3-2", DAY))
+    self.assertEqual(diary.mentioned_days("今天聊了什麼？", DAY), (DAY, DAY))
+    self.assertFalse(matching({"notes": ["準備陶藝課"]}, DAY, "昨天陶藝課做了什麼？"))
+    book = {"2025-12-03": "讀完紅樓夢", "2026-12-03": "讀完西遊記",
+            "2026-12-15": "陶藝課做杯子", "2026-12-18": "陶藝課捏花瓶",
+            "2026-12-28": "晚餐吃披薩"}
+    index = diary.JournalIndex(book)
+    for question, answer, other in [
+        ("去年12月3日讀完什麼？", "紅樓夢", "西遊記"),
+        ("2026-12-03讀完什麼？", "西遊記", "紅樓夢"),
+        ("兩週前陶藝課做了什麼？", "杯子", "花瓶"),
+        ("十一天前陶藝課做了什麼？", "花瓶", "杯子"),
+    ]:
+      result = recalled(book, question, DAY, index)
+      self.assertIn(answer, result, question)
+      self.assertNotIn(other, result)
+    self.assertFalse(recalled(book, "昨天陶藝課做了什麼？", DAY, index))
+    self.assertFalse(recalled(book, "上週陶藝課做了什麼？", DAY, index))
+    book["2026-12-28"] = "晚餐吃飯糰"
+    self.assertIn("飯糰", recalled(book, "晚餐吃什麼？", DAY, index))
+    self.assertFalse(diary.search(book, "披薩", index=index))
+    book.clear()
+    self.assertFalse(diary.search(book, "飯糰", index=index))
+    self.assertFalse(index.postings)
+
+  def test_latest_without_rewriting(self):
+    items = ["我不喜歡喝豆漿", "我喜歡喝豆漿", "我喜歡喝豆漿拿鐵", "朋友喜歡喝豆漿"]
+    stats = {items[0]: {"day": "2026-12-25", "count": 1}, items[1]: {"day": "2026-10-25", "count": 8}}
+    data = {"habits": list(items)}
+    selected = select_memory(data, DAY, "我喜歡喝豆漿嗎？", stats, related_only=True)
+    self.assertCountEqual(selected["habits"], [items[0], items[2]])
+    self.assertEqual(data["habits"], items)
+    book = {"2026-10-01": "我住在新竹", "2026-11-01": "我搬到嘉義了\n我搬到嘉義了"}
+    result = recalled(book, "我現在住在哪裡？", DAY)
+    self.assertEqual(result.count("嘉義"), 1)
+    self.assertNotIn("新竹", result)
+    self.assertIn("新竹", recalled(book, "10月1日我住在哪裡？", DAY))
+    self.assertEqual(recalled(book, "我現在住在哪裡？", DAY, facts=["住在花蓮"]), "")
+    self.assertIn("新竹", book["2026-10-01"])
+
+  def test_follow_up_uses_last_owner_topic(self):
+    history = [{"role": "user", "content": "我姊姊的事"}, {"role": "assistant", "content": "哥哥嗎"},
+               {"role": "user", "content": "後來呢？"}]
+    query, summary = diary.context_rows("她在哪裡上學？", history, [turn("昨天整理廚房")], [], DAY)
+    self.assertFalse(summary)
+    result = recalled({DAY.isoformat(): "姐姐就讀松林國中\n哥哥就讀楊柳國中"}, query, DAY)
+    self.assertIn("松林", result)
+    self.assertNotIn("楊柳", result)
+    self.assertEqual(diary.context_rows("我想吃餅乾", history, [], [], DAY), ("我想吃餅乾", []))
+    self.assertFalse(recalled({DAY.isoformat(): "我生日是7月8日"}, "妳的生日呢？", DAY))
+
+  def test_link_explicit_name_only(self):
+    book = {DAY.isoformat(): "若晴在青光書局工作。\n小周在銀行工作。"}
+    question = "我室友在哪裡工作？"
+    self.assertEqual(recalled(book, question, DAY), "")
+    result = recalled(book, question, DAY, facts=["室友叫若晴", "同事叫小周"])
+    self.assertIn("青光書局", result)
+    self.assertNotIn("銀行", result)
+    self.assertFalse(recalled({DAY.isoformat(): "我生日是7月8日"}, "妳記得妳的生日嗎？", DAY))
+
+  def test_diary_includes_old_impressions_for_corrections(self):
+    data = {"habits": ["喜歡吃酪梨", "喜歡吃芭樂"], "profile": ["名字叫小萬"]}
+    _, prompt = diary_prompt("測試", "", data, [turn("昨天散步"), turn("我現在不喜歡吃酪梨了")], DAY)
+    self.assertIn('"喜歡吃酪梨"', prompt)
+    self.assertIn('"喜歡吃芭樂"', prompt)
+    self.assertIn('"名字叫小萬"', prompt)
+
   def test_bad_claims(self):
     for said, claim in [
         ("我不喜歡香菜", "喜歡香菜"), ("我喜歡香菜", "不喜歡香菜"),
@@ -90,8 +350,8 @@ class MemoryTests(unittest.TestCase):
     memory = merge_memory({"habits": ["喜歡喝咖啡"]}, add, [])
     self.assertCountEqual(memory["habits"], ["現在戒咖啡了", "改喝無糖茶"])
     self.assertIn("買木板", memory["notes"][0])
-    _, summary = diary.context("我想用木板做什麼？", [], turns, [], DAY)
-    self.assertIn("胡桃木書桌", summary)
+    _, summary = diary.context_rows("我想用木板做什麼？", [], turns, [], DAY)
+    self.assertTrue(any("胡桃木書桌" in text for _, text in summary))
 
   def test_legacy_round_trip(self):
     old = {
@@ -118,7 +378,7 @@ class MemoryTests(unittest.TestCase):
       self.assertEqual(restored["memory"]["profile"][:-1], old["memory"]["profile"])
       self.assertEqual(again.get("b")["memory"], old["memory"])
       self.assertEqual(restored["memory_stats"]["新資料"]["count"], 1)
-      self.assertIn("整理房間", diary.context("接下來呢", [], restored["pending"], [], DAY)[1])
+      self.assertIn("整理房間", diary.context_rows("接下來呢", [], restored["pending"], [], DAY)[1][0][1])
 
   def test_unreadable_state_survives_save(self):
     with tempfile.TemporaryDirectory() as folder:
@@ -133,15 +393,81 @@ class MemoryTests(unittest.TestCase):
         with open(path, encoding="utf8") as f:
           self.assertEqual(f.read(), broken)
 
+  def test_restore_all_characters_and_preserve_broken_copy(self):
+    with tempfile.TemporaryDirectory() as folder:
+      path = Path(folder, "state.json")
+      store = StateStore(path)
+      store.get("a")["pending"].append(turn("測試五子棋"))
+      store.get("b")["journal"]["2026-11-30"] = "測試日記"
+      store.save()
+      original = path.read_bytes()
+      path.write_bytes(b'{"a":')
+      broken = StateStore(path)
+      self.assertTrue(broken.needs_recovery)
+      damaged = broken.recover()
+      self.assertEqual(Path(damaged).read_bytes(), b'{"a":')
+      self.assertEqual(path.read_bytes(), original)
+      self.assertEqual(broken.get("b")["journal"]["2026-11-30"], "測試日記")
+      self.assertEqual(broken.get("a")["pending"][0], turn("測試五子棋"))
+      broken.save()
+      with self.assertRaises(OSError):
+        broken.recover()
+
+  def test_invalid_nested_state_and_backup_cannot_replace_primary(self):
+    with tempfile.TemporaryDirectory() as folder:
+      path = Path(folder, "state.json")
+      for invalid in ({"memory": {"habits": 1}}, {"pending": [["invalid", "a", "b"]]},
+                      {"journal": "abc"}, {"bond": {"affinity": -4}}):
+        raw = json.dumps({"a": invalid})
+        path.write_text(raw)
+        Path(str(path) + ".bak").write_text(raw)
+        store = StateStore(path)
+        self.assertTrue(store.needs_recovery)
+        self.assertIsNone(store.recovery_data())
+        store.get("a")
+        with self.assertRaises(OSError):
+          store.recover()
+        with self.assertRaises(OSError):
+          store.save()
+        self.assertEqual(path.read_text(), raw)
+
+  def test_external_change_stops_stale_save(self):
+    with tempfile.TemporaryDirectory() as folder:
+      path = Path(folder, "state.json")
+      store = StateStore(path)
+      store.get("test")
+      store.save()
+      old_backup = Path(store.backup).read_bytes()
+      path.write_text('{"other":{}}')
+      with self.assertRaises(OSError):
+        store.save()
+      self.assertEqual(path.read_text(), '{"other":{}}')
+      self.assertEqual(Path(store.backup).read_bytes(), old_backup)
+
+  def test_missing_primary_requires_consent(self):
+    with tempfile.TemporaryDirectory() as folder:
+      path = Path(folder, "state.json")
+      Path(str(path) + ".bak").write_text('{"a":{}}')
+      store = StateStore(path)
+      self.assertTrue(store.needs_recovery)
+      self.assertFalse(path.exists())
+      self.assertEqual(store.recover(), "")
+      self.assertFalse(StateStore(path).needs_recovery)
+
   def test_rank_and_bound(self):
     state = {"memory": {"profile": ["生日5月3日"] + [f"朋友{i}" for i in range(60)],
                         "habits": ["喜歡烏龍茶", "喜歡聽音樂"] + [f"習慣{i}" for i in range(50)]}}
     for _ in range(3):
       update_stats(state, {"habits": ["喜歡聽音樂"]}, DAY)
     data = state["memory"]
-    prompt = memory_prompt(data, DAY, "我喜歡烏龍茶嗎", state["memory_stats"])
-    for expected in ("生日5月3日", "喜歡烏龍茶", "喜歡聽音樂"):
-      self.assertIn(expected, prompt)
+    prompt = matching(data, DAY, "我喜歡烏龍茶嗎", state["memory_stats"])
+    self.assertIn("喜歡烏龍茶", prompt)
+    self.assertNotIn("生日5月3日", prompt)
+    self.assertNotIn("喜歡聽音樂", prompt)
+    overview = memory_prompt(data, DAY, stats=state["memory_stats"])
+    for expected in ("生日5月3日", "喜歡聽音樂"):
+      self.assertIn(expected, overview)
+    self.assertLess(len(overview), 1500)
     self.assertLess(len(prompt), 1500)
     self.assertLess(len(diary_prompt("角色", "", data, [turn("烏龍茶")], DAY)[1]), 2000)
     self.assertEqual(state["memory_stats"]["喜歡聽音樂"]["count"], 3)
@@ -155,6 +481,10 @@ class MemoryTests(unittest.TestCase):
     update_stats(state, add, DAY)
     self.assertIn("面試很緊張", memory_prompt(state["memory"], DAY, stats=state["memory_stats"]))
     self.assertNotIn("緊張", memory_prompt(state["memory"], DAY + timedelta(days=5), stats=state["memory_stats"]))
+    later = matching(state["memory"], DAY + timedelta(days=5), "最近面試心情如何", state["memory_stats"])
+    self.assertIn("12月29日當時", later)
+    self.assertIn("緊張", later)
+    self.assertFalse(matching(state["memory"], DAY + timedelta(days=10), "最近面試心情如何", state["memory_stats"]))
     self.assertTrue(state["memory"]["notes"])
 
   def test_single_day_search_and_old_entries(self):
@@ -162,21 +492,21 @@ class MemoryTests(unittest.TestCase):
     for i in range(50):
       diary.add_entry(journal, "2026-12-28", "08:00", "建模地點在台中" if i == 22 else f"第{i}段" + "讀書" * 70)
     self.assertIn("第0段", journal["2026-12-28"])
-    result = diary.recall(journal, "昨天建模地點在哪裡", DAY)
+    result = recalled(journal, "昨天建模地點在哪裡", DAY)
     self.assertIn("台中", result)
     self.assertLess(len(result), 900)
-    self.assertEqual(diary.recall(journal, "前天建模地點在哪裡", DAY), "")
+    self.assertEqual(recalled(journal, "前天建模地點在哪裡", DAY), "")
 
   def test_follow_up_and_synonym(self):
     journal = {"2026-11-01": "[10:00] 用 Blender 做貓咪。"}
-    query, _ = diary.context("後來呢", [{"role": "user", "content": "那個作品"}], [], [], DAY)
-    self.assertIn("Blender", diary.recall(journal, query, DAY))
-    self.assertEqual(diary.context("你好", [], [turn("（系統事件：主人正在玩）")], [], DAY), ("你好", ""))
+    query, _ = diary.context_rows("後來呢", [{"role": "user", "content": "那個作品"}], [], [], DAY)
+    self.assertIn("Blender", recalled(journal, query, DAY))
+    self.assertEqual(diary.context_rows("你好", [], [turn("（系統事件：主人正在玩）")], [], DAY), ("你好", []))
 
   def test_unrelated_summary_and_partial_english_word(self):
     old = [turn("明天有面試")]
-    self.assertEqual(diary.context("你記得我養了幾隻貓嗎？", [], old, [], DAY)[1], "")
-    self.assertIn("面試", diary.context("剛剛說了什麼？", [], old, [], DAY)[1])
+    self.assertEqual(diary.context_rows("你記得我養了幾隻貓嗎？", [], old, [], DAY)[1], [])
+    self.assertIn("面試", diary.context_rows("剛剛說了什麼？", [], old, [], DAY)[1][0][1])
     journal = {"2026-12-01": "主人用 Blender 建模"}
     self.assertEqual(diary.search(journal, "Blend"), [])
     self.assertTrue(diary.search(journal, "BLENDER"))
@@ -189,7 +519,7 @@ class MemoryTests(unittest.TestCase):
     self.assertIn("12隻貓", entry)
     self.assertIn("面試", entry)
     self.assertIn("12月30日", entry)
-    recall = diary.recall({DAY.isoformat(): entry}, "記得我養了幾隻貓嗎", DAY)
+    recall = recalled({DAY.isoformat(): entry}, "記得我養了幾隻貓嗎", DAY)
     self.assertIn("12隻貓", recall)
     self.assertNotIn("面試", recall)
     self.assertNotIn("香菜", recall)
@@ -198,12 +528,14 @@ class MemoryTests(unittest.TestCase):
 
   def test_specific_question_avoids_unrelated_facts(self):
     facts = {"profile": ["生日是3月5日", "養了12隻貓"], "habits": ["不喜歡香菜"], "notes": ["面試"]}
-    text = memory_prompt(facts, DAY, "記得我養了幾隻貓嗎")
+    text = matching(facts, DAY, "記得我養了幾隻貓嗎")
     self.assertIn("12隻貓", text)
     self.assertNotIn("香菜", text)
     self.assertNotIn("面試", text)
-    note = diary.unsure("我跟朋友誰喜歡香菜？", "朋友喜歡香菜，但我不喜歡", ["不喜歡香菜"], "", DAY)
-    self.assertIn("兩人", note)
+    note = diary.Notes([("", "不喜歡香菜")], [(DAY.isoformat(), "朋友喜歡香菜")], [], 4)
+    prompt = note.prompt("我跟朋友誰喜歡香菜？", DAY, {DAY.isoformat(): "朋友喜歡香菜"})
+    self.assertIn("- 不喜歡香菜\n", prompt)
+    self.assertIn("今天，朋友喜歡香菜\n", prompt)
 
   def test_event_has_to_be_unambiguous(self):
     note = "12月30日要面試"

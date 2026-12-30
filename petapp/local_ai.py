@@ -29,11 +29,13 @@ PROVIDER = "builtin"
 BRAIN_DIR = os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "AI_Desktop_Pet", "brain"
 )
+VOICE_DIR = os.path.join(os.path.dirname(BRAIN_DIR), "voice")  # 本機配音，見 local_voice.py
 # 安裝時勾了「自動下載內建大腦」會留下這個記號，下載完或使用者取消才移除
 DOWNLOAD_FLAG = os.path.join(os.path.dirname(BRAIN_DIR), "download_brain")
 IDLE_SECONDS = 15 * 60  # 這麼久沒用就關掉模型，把記憶體還給電腦
 START_TIMEOUT = 180
 CHUNK = 1 << 20
+_engine_lock = threading.Lock()
 GPU_NAMES = re.compile(r"NVIDIA|Radeon RX|\bArc\b", re.IGNORECASE)
 
 
@@ -151,25 +153,52 @@ def download_size(model: str) -> int:
 
 def install(model: str, progress=lambda done, total: None, cancelled=lambda: False) -> None:
   """下載並核對模型與執行程式。中斷後再執行會從上次的地方繼續。"""
-  files = _missing(model)
-  os.makedirs(BRAIN_DIR, exist_ok=True)
-  needed = download_size(model) + 500 * 2**20
-  free = shutil.disk_usage(BRAIN_DIR).free
-  if free < needed:
-    raise LLMError(f"硬碟空間不夠，還需要 {(needed - free) / 1e9:.1f} GB")
+  install_files(_missing(model), BRAIN_DIR, progress, cancelled)
+
+
+def install_files(files: list, folder: str, progress, cancelled) -> None:
+  """模型放在 folder，執行程式固定放在大腦的資料夾，由大腦和本機配音共用。"""
+  os.makedirs(folder, exist_ok=True)
+  left = 500 * 2**20
+  for file in files:
+    part = os.path.join(BRAIN_DIR if file is ENGINE else folder, file.name + ".part")
+    left += file.size - (os.path.getsize(part) if os.path.exists(part) else 0)
+  free = shutil.disk_usage(folder).free
+  if free < left:
+    raise LLMError(f"硬碟空間不夠，還需要 {(left - free) / 1e9:.1f} GB")
   total, before = sum(f.size for f in files), 0
   for file in files:
-    part = _path(file.name + ".part")
-    _fetch(file, part, lambda done, base=before: progress(base + done, total), cancelled)
-    if _sha256(part, cancelled) != file.sha256:
-      os.remove(part)
-      raise LLMError("下載的檔案內容不正確，已經刪除，請再下載一次")
+    report = lambda done, base=before: progress(base + done, total)
     if file is ENGINE:
+      _install_engine(report, cancelled)
+    else:
+      path = os.path.join(folder, file.name)
+      download(file, path + ".part", report, cancelled)
+      os.replace(path + ".part", path)
+    before += file.size
+
+
+def _install_engine(progress, cancelled) -> None:
+  while not _engine_lock.acquire(timeout=0.2):  # 大腦和配音同時下載時，只抓一份
+    if cancelled():
+      raise Cancelled()
+  try:
+    if not os.path.isfile(engine_exe()):
+      os.makedirs(BRAIN_DIR, exist_ok=True)
+      part = _path(ENGINE.name + ".part")
+      download(ENGINE, part, progress, cancelled)
       _unpack(part)
       os.remove(part)
-    else:
-      os.replace(part, _path(file.name))
-    before += file.size
+  finally:
+    _engine_lock.release()
+
+
+def download(file: Download, part: str, progress, cancelled) -> None:
+  """下載到 part 並核對雜湊，中斷過的話會接著下載。"""
+  _fetch(file, part, progress, cancelled)
+  if _sha256(part, cancelled) != file.sha256:
+    os.remove(part)
+    raise LLMError("下載的檔案內容不正確，已經刪除，請再下載一次")
 
 
 def _fetch(file: Download, part: str, progress, cancelled) -> None:
@@ -234,14 +263,20 @@ def _unpack(archive: str) -> None:
 
 
 def remove(model: str) -> None:
-  """刪除模型。沒有其他模型時，執行程式也一起刪除。"""
+  """刪除模型。沒有其他東西要用時，執行程式也一起刪除。"""
   server.stop()
   name = MODELS[model].file.name
   for path in (_path(name), _path(name + ".part")):
     if os.path.exists(path):
       os.remove(path)
-  if not any(os.path.isfile(_path(m.file.name)) for m in MODELS.values()):
-    shutil.rmtree(BRAIN_DIR, ignore_errors=True)
+  remove_unused_engine()
+
+
+def remove_unused_engine() -> None:
+  names = [m.file.name for m in MODELS.values()]
+  if os.path.isdir(VOICE_DIR) or any(os.path.exists(_path(n + end)) for n in names for end in ("", ".part")):
+    return
+  shutil.rmtree(BRAIN_DIR, ignore_errors=True)
 
 
 # ----------------- 執行 -----------------
@@ -291,6 +326,9 @@ def _environment() -> dict:
 class Server:
   """需要時才啟動，閒置一陣子就關閉。可以從任何執行緒使用。"""
 
+  name = "內建大腦"
+  place = "API 連線"  # 在控制面板的哪一頁管理
+
   def __init__(self):
     self.use_gpu = True
     self._lock = threading.Lock()
@@ -325,8 +363,8 @@ class Server:
 
   def ensure(self, model: str, cancelled=lambda: False) -> tuple:
     """確定模型已經可以使用，回傳 (網址, 金鑰)。"""
-    if not installed(model):
-      raise LLMError("內建大腦還沒有下載，請到控制面板的「API 連線」下載")
+    if not self._ready(model):
+      raise LLMError(f"{self.name}還沒有下載，請到控制面板的「{self.place}」下載")
     self.touch()
     with self._lock:
       if not self.running or self._model != model:
@@ -339,7 +377,7 @@ class Server:
           raise Cancelled()
         if process.poll() is not None:
           if not self._on_gpu:
-            raise LLMError("內建大腦啟動失敗，請再試一次。如果一直失敗，請到「API 連線」刪除後重新下載")
+            raise LLMError(f"{self.name}啟動失敗，請再試一次。如果一直失敗，請到「{self.place}」刪除後重新下載")
           self._gpu_failed = True  # 顯示卡不能用就改用處理器
           self._start(model)
           continue
@@ -350,27 +388,21 @@ class Server:
         raise Cancelled()
       if time.monotonic() > deadline:
         self.stop()
-        raise LLMError("內建大腦太久沒有啟動完成，電腦的記憶體可能不夠")
+        raise LLMError(f"{self.name}太久沒有啟動完成，電腦的記憶體可能不夠")
       time.sleep(0.15)
 
   def _start(self, model: str) -> None:
     self._stop()
-    device = self._pick_device(MODELS[model].gpu_memory)
-    self._on_gpu = device != "none"
+    options = self._options(model)
     with socket.socket() as s:
       s.bind(("127.0.0.1", 0))
       port = s.getsockname()[1]
     self._url, self._key = f"http://127.0.0.1:{port}", secrets.token_urlsafe(24)
     cores = psutil.cpu_count(logical=False) or 4
     arguments = [
-        engine_exe(), "-m", _path(MODELS[model].file.name),
+        engine_exe(), *options,
         "--host", "127.0.0.1", "--port", str(port), "--no-ui",
-        # 兩個位置各 16384：聊天和整理記憶分開，才不會互相沖掉快取
-        "-c", "32768", "-np", "2",
-        "-t", str(max(2, min(8, cores - 1))),
-        "-dev", device, "-ngl", "99" if self._on_gpu else "0",
-        "--jinja", "--reasoning-budget", "0",
-        "--ctx-checkpoints", "6", "--cache-ram", "0",
+        "-t", str(max(2, min(8, cores - 1))), "--cache-ram", "0",
     ]
     try:
       self._process = subprocess.Popen(
@@ -382,14 +414,28 @@ class Server:
           creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
       )
     except OSError as e:
-      raise LLMError("內建大腦無法執行，可能被防毒軟體擋住了") from e
+      raise LLMError(f"{self.name}無法執行，可能被防毒軟體擋住了") from e
     self._job = _tie_to_this_process(self._process)
     self._model = model
 
-  def _pick_device(self, memory: int) -> str:
-    """有夠大的獨立顯示卡才使用，內建顯示不一定比處理器快。"""
+  def _ready(self, model: str) -> bool:
+    return installed(model)
+
+  def _options(self, model: str) -> list:
+    """啟動這個模型的參數，同時決定要不要用顯示卡。"""
+    device = choose_device(self._list_devices(), MODELS[model].gpu_memory)
+    self._on_gpu = device != "none"
+    return [
+        "-m", _path(MODELS[model].file.name),
+        # 兩個位置各 16384：聊天和整理記憶分開，才不會互相沖掉快取
+        "-c", "32768", "-np", "2",
+        "-dev", device, "-ngl", "99" if self._on_gpu else "0",
+        "--jinja", "--reasoning-budget", "0", "--ctx-checkpoints", "6",
+    ]
+
+  def _list_devices(self) -> str:
     if not self.use_gpu or self._gpu_failed or self._gpu_crashed:
-      return "none"
+      return ""
     try:
       listing = subprocess.run(
           [engine_exe(), "--list-devices"],
@@ -397,8 +443,8 @@ class Server:
           creationflags=subprocess.CREATE_NO_WINDOW,
       )
     except (OSError, subprocess.TimeoutExpired):
-      return "none"
-    return choose_device((listing.stdout + listing.stderr).decode("utf-8", "replace"), memory)
+      return ""
+    return (listing.stdout + listing.stderr).decode("utf-8", "replace")
 
   def _stop(self) -> None:
     process, self._process = self._process, None
@@ -413,8 +459,8 @@ class Server:
     with self._lock:
       self._stop()
 
-  def stop_if_idle(self) -> None:
-    if self.running and time.monotonic() - self._used > IDLE_SECONDS:
+  def stop_if_idle(self, seconds: int = IDLE_SECONDS) -> None:
+    if self.running and time.monotonic() - self._used > seconds:
       self.stop()
       self._gpu_crashed = False  # 下次再試試看顯示卡
 
@@ -426,6 +472,7 @@ class Server:
 
 
 def choose_device(listing: str, memory: int) -> str:
+  """有夠大的獨立顯示卡才使用，內建顯示不一定比處理器快。"""
   for name, label, free in re.findall(r"^\s*(\w+): (.+) \(\d+ MiB, (\d+) MiB free\)", listing, re.M):
     if GPU_NAMES.search(label) and int(free) >= memory:
       return name

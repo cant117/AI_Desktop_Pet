@@ -34,6 +34,26 @@
   const state = { x: 0, y: 0, ...FACES[''] };
   let target = { x: 0, y: 0 }, view = { x: 0, y: 0, zoom: 100 };
   let mood = '', sleeping = false, visible = false, ready = false, interval = 33, last = 0;
+  let frameId = null, forcePaint = true, marksVisible = false;
+  let waitId = null, activeUntil = 0, speaking = false, background = false;
+  let gameIdle = false;
+
+  function requestFrame() {
+    if (visible && ready && frameId === null) frameId = requestAnimationFrame(frame);
+  }
+
+  function refresh() {
+    forcePaint = true;
+    clearTimeout(waitId);
+    waitId = null;
+    requestFrame();
+  }
+
+  function wake() {
+    activeUntil = performance.now() + 1100; // 視線、手臂與髮絲回穩後才降頻
+    if (waitId !== null) refresh();
+  }
+  const torso = { x: 0, y: 0, waist: 0, hem: 0 };
   let getMouth = () => 0;
   let nextBlink = 2200, blinkStart = -1000, nextTwitch = 3000, twitchStart = -1000, twitchSide = 0;
 
@@ -389,7 +409,29 @@
     return s.v;
   }
 
-  function deform(time, dt, twitch) {
+  // 視線先到，胸口、腰、裙襬依序跟上。以秒為單位，切換幀率不改變動作快慢。
+  function followBody(dt) {
+    const follow = (value, goal, seconds) => mix(value, goal, 1 - Math.exp(-dt / seconds));
+    torso.x = follow(torso.x, state.x, 0.09);
+    torso.y = follow(torso.y, state.y, 0.11);
+    torso.waist = follow(torso.waist, torso.x, 0.09);
+    torso.hem = follow(torso.hem, torso.waist, 0.12);
+  }
+
+  // 胸口稍轉、腰部移重心，腳底保持原位。網格和兩邊袖子共用同一套位移。
+  function posture(y) {
+    const waist = step(176, 355, y), hem = step(335, 490, y);
+    const shift = mix(7.2 * torso.x, 3.2 * torso.waist, waist);
+    const upper = step(112, 190, y) * (1 - step(260, 365, y));
+    return {
+      x: mix(shift, 1.4 * torso.hem, hem) * (1 - step(485, 720, y)),
+      y: -torso.y * (3.4 - 2.6 * waist) * (1 - hem),
+      roll: torso.x * 0.029 * upper,
+      turn: torso.x * 0.014 * upper,
+    };
+  }
+
+  function deform(time, dt, twitch, render) {
     const slow = sleeping ? 1.2 : 1.9, breath = Math.sin(time * slow);
     const tilt = (state.tilt + state.x * 2.4 + Math.sin(time * 0.7) * 0.8 + poise.tilt + (sleeping ? 5 : 0)) * Math.PI / 180;
     const yaw = state.x, pitch = state.y + state.nod;
@@ -399,14 +441,18 @@
     const wind = Math.sin(time * 0.9) * 1.5 + Math.sin(time * 1.7 + 1) * 0.6;
     const hair = spring('hair', wind - yaw * 1.4, -turn * 90 - slide * 9, dt);
     const ribbon = spring('ribbon', Math.sin(time * 1.3) * 0.8, -turn * 110 - slide * 10, dt);
-    const skirt = spring('skirt', Math.sin(time * 0.8 + 2) * 1.6 + yaw * 1.2, slide * 7, dt);
+    const skirt = spring('skirt', Math.sin(time * 0.8 + 2) * 1.6 + (torso.hem - torso.waist) * 2, slide * 5, dt);
     const droop = { sad: 13, shy: 9, angry: 11, happy: -3, shock: -5 }[mood] || 0;
     const ear = spring('ear', sleeping ? 9 : droop, 0, dt) * Math.PI / 180;
+    // 物理拆成小步時只在最後一步算整片網格、上傳頂點。
+    if (!render) return;
     const cos = Math.cos(tilt) - 1, sin = Math.sin(tilt);
     const bounce = mood === 'happy' && !sleeping ? Math.abs(Math.sin(time * 4.2)) * 2.4 : 0;
     const browTilt = state.brow * 3.6, browLift = state.lift * 1.5;
+    let pose;
     for (let i = 0; i < count; i++) {
       const x = rest[i * 2], y = rest[i * 2 + 1], h = w.head[i], d = w.dome[i], u = w.upper[i];
+      if (i % cols === 0) pose = posture(y);
       let dx = 0, dy = 0;
       // 眉毛
       const bl = w.browL[i], br = w.browR[i];
@@ -418,7 +464,7 @@
       if (er) { const a = (ear + (twitchSide > 0 ? twitch : 0)) * er; dx -= (y - 74) * a; dy += (x - 236) * a; }
       // 頭：以脖子為軸傾斜，加上轉頭的視差
       if (h) {
-        dx += h * ((x - CX) * cos - (y - 172) * sin + yaw * 1.4) + d * yaw * 5.2;
+        dx += h * ((x - CX) * cos - (y - 172) * sin + yaw * 0.6) + d * yaw * 3.4;
         dy += h * ((x - CX) * sin + (y - 172) * cos - pitch * 1.2) - d * pitch * 3.8;
       }
       const f = w.hair[i];
@@ -430,7 +476,8 @@
       // 呼吸與身體重心
       const c = w.chest[i];
       if (c) dy -= c * breath * 0.55;
-      dx += u * (yaw * 1.6 + poise.x);
+      dx += u * poise.x + pose.x - pose.turn * Math.abs(x - CX);
+      dy += pose.y + pose.roll * (x - CX);
       const pl = w.puffL[i], pr = w.puffR[i];
       if (pl) { dx += pl * arms[0].ex; dy += pl * arms[0].ey; }
       if (pr) { dx -= pr * arms[1].ex; dy += pr * arms[1].ey; }
@@ -438,7 +485,7 @@
       moved[i * 2] = x + dx;
       moved[i * 2 + 1] = y + dy;
     }
-    return { breath, x: yaw * 1.6 + poise.x, y: -(breath * 1.1 + bounce + poise.lift) + (sleeping ? 1.5 : 0) };
+    return { breath, x: poise.x, y: -(breath * 1.1 + bounce + poise.lift) + (sleeping ? 1.5 : 0) };
   }
 
   // ----------------- 手臂 -----------------
@@ -497,6 +544,7 @@
   let gesture = null, gestureEnd = 0, gestureStart = 0, mainSide = 0;
 
   function perform(name, time) {
+    wake();
     const next = GESTURES[name];
     if (next && next !== gesture) mainSide = 1 - mainSide; // 單手動作左右輪流
     if (next !== gesture) gestureStart = performance.now();
@@ -519,7 +567,10 @@
   }
 
   function moveArms(now, dt) {
-    if (gesture && (now > gestureEnd || sleeping)) gesture = null;
+    if (gesture && (now > gestureEnd || sleeping)) {
+      gesture = null;
+      wake();
+    }
     const pose = sleeping ? GESTURES.fold : gesture;
     const seconds = (now - gestureStart) / 1000;
     const pull = (value, speed, to, stiff, damp) => speed + ((to - value) * stiff - speed * damp) * dt;
@@ -620,7 +671,11 @@
     };
     for (const arm of arms) {
       const bent = step(14, 60, Math.abs(arm.a)), up = step(90, 140, arm.a);
-      const base = chain(arm.side < 0 ? shift(body.x, body.y) : [-1, 0, 0, 1, CX * 2 + body.x, body.y], shift(arm.ex, arm.ey));
+      const pose = posture(SHOULDER[1]);
+      const offset = (CX - SHOULDER[0]) * arm.side;
+      const x = body.x + pose.x - pose.turn * Math.abs(offset);
+      const y = body.y + pose.y + pose.roll * offset;
+      const base = chain(arm.side < 0 ? shift(x, y) : [-1, 0, 0, 1, CX * 2 + x, y], shift(arm.ex, arm.ey));
       // 上臂抬起時袖子跟著往外轉一點，手肘位置也跟著動
       const sleeve = chain(base, shift(...SHOULDER), rotate(-arm.ey * 0.7), [1 - 0.14 * bent * (up + step(158, 176, arm.a)), 0, 0, 1, 0, 0], shift(-SHOULDER[0], -SHOULDER[1]));
       const ex = ELBOW[0] + UPPER[0] * OUT * bent, ey = ELBOW[1] + UPPER[1] * OUT * bent;
@@ -655,7 +710,9 @@
   function setup(image) {
     const index = buildMesh(image);
     indexCount = index.length;
-    gl = view3d.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true });
+    gl = view3d.getContext('webgl2', {
+      alpha: true, premultipliedAlpha: true, antialias: true, preserveDrawingBuffer: true
+    });
     if (!gl) throw new Error('WebGL2 unavailable');
     const compile = (type, source) => {
       const shader = gl.createShader(type);
@@ -752,9 +809,14 @@
 
   /** 生氣記號與 Zzz 畫在最上層 */
   function drawMarks(scale, left, top, breath) {
+    const needed = !gl || sleeping || mood === 'angry';
+    if (!needed && !marksVisible) return;
+    marksVisible = needed;
     pen.setTransform(1, 0, 0, 1, 0, 0);
     pen.clearRect(0, 0, marks.width, marks.height);
-    if (!gl) { // 顯示卡不支援 WebGL 2：立繪不變形，只保留表情
+    if (!gl) { // 顯示卡暫時中斷時使用同一套原畫，表情與視線仍可更新。
+      left += torso.x * 5 * scale;
+      top -= torso.y * 2 * scale;
       pen.setTransform(scale, 0, 0, scale, left, top);
       pen.drawImage(art, 0, 0, W, H);
       pen.drawImage(face, FACE.x, FACE.y, FACE.w, FACE.h);
@@ -795,35 +857,62 @@
     }
   }
 
-  function frame(now) {
-    if (!visible) return;
-    requestAnimationFrame(frame);
-    if (!ready || now - last < interval - 4) return;
-    const dt = Math.min(0.05, (now - last) / 1000), time = now / 1000;
-    last = now;
-    const goal = { ...FACES[''], ...(sleeping ? { eye: 0, nod: -0.9, curve: 0.6 } : FACES[mood]) };
+  function advance(now, dt, goal, twitch, render) {
     const ease = 1 - Math.exp(-dt * 10);
-    state.x += ((sleeping ? 0.15 : target.x) - state.x) * ease * 0.6;
-    state.y += ((sleeping ? 0 : target.y) - state.y) * ease * 0.6;
+    state.x += ((sleeping ? 0.15 : target.x) - state.x) * ease;
+    state.y += ((sleeping ? 0 : target.y) - state.y) * ease;
+    followBody(dt);
     for (const key of KEYS) state[key] += (goal[key] - state[key]) * ease;
+    moveArms(now, dt);
+    return deform(now / 1000, dt, twitch, render && gl);
+  }
+
+  function frame(now) {
+    frameId = null;
+    if (!visible || !ready) return;
+    if (!forcePaint && now - last < interval - 4) return requestFrame();
+    forcePaint = false;
+    const time = now / 1000;
+    const goal = { ...FACES[''], ...(sleeping ? { eye: 0, nod: -0.9, curve: 0.6 } : FACES[mood]) };
     if (now > nextBlink) { blinkStart = now; nextBlink = now + 2200 + Math.random() * 3800; }
     if (now > nextTwitch) { twitchStart = now; twitchSide = Math.floor(Math.random() * 3) - 1 || 1; nextTwitch = now + 3500 + Math.random() * 6000; }
     const passed = now - blinkStart;
     const blink = passed < 170 && mood !== 'shock' ? Math.abs(1 - passed / 85) : 1;
     const twitch = now - twitchStart < 340 ? Math.sin((now - twitchStart) / 340 * Math.PI * 2) * 0.12 : 0;
     const talk = getMouth();
+    // 待機間隔較長時分步更新彈簧，只在最後一步算網格。從隱藏狀態回來不補整段動畫。
+    const elapsed = clamp(now - last, 0, 200);
+    const steps = Math.max(1, Math.ceil((elapsed - 0.1) / (1000 / 30)));
+    const stepMs = elapsed / steps;
+    let body;
+    for (let i = steps - 1; i >= 0; i--) {
+      body = advance(now - i * stepMs, stepMs / 1000, goal, twitch, i === 0);
+    }
+    last = now;
     const mouth = Math.max(sleeping ? 0 : state.open * (talk ? 0.35 : 1), talk * 0.85);
     const eye = state.eye * blink;
-    const changed = drawFace(eye, mouth, clamp(state.x + state.lookX, -1, 1), clamp(state.y + state.lookY, -1, 1), time);
-    moveArms(now, dt);
-    const body = deform(time, dt, twitch), { breath } = body;
-    placeArms(body);
+    const gazeX = sleeping ? state.x : mix(state.x, target.x, 0.24);
+    const gazeY = sleeping ? state.y : mix(state.y, target.y, 0.24);
+    const changed = drawFace(eye, mouth, clamp(gazeX + state.lookX, -1, 1), clamp(gazeY + state.lookY, -1, 1), time);
+    if (gl) placeArms(body);
 
     resize();
     const scale = view3d.height / VISIBLE * view.zoom / 100;
     const left = view3d.width / 2 - CX * scale + view3d.width * view.x / 100, top = 4 * scale - view3d.height * view.y / 100;
     if (gl) paint(changed, scale, left, top);
-    drawMarks(scale, left, top, breath);
+    drawMarks(scale, left, top, gl ? body.breath : Math.sin(time * (sleeping ? 1.2 : 1.9)));
+    if (gl && view3d.hidden) view3d.hidden = false;
+    if (speaking || talk || gesture || mood || now < activeUntil || passed < 170 || now - twitchStart < 340) {
+      requestFrame();
+    } else {
+      // 待機時不跟著螢幕每次刷新喚醒網頁。預留幾毫秒等垂直同步，並扣除這格的繪圖時間。
+      const idle = background ? 200 : gameIdle ? 100 : 50;
+      const due = Math.min(now + Math.max(interval, idle), nextBlink, nextTwitch);
+      waitId = setTimeout(() => {
+        waitId = null;
+        requestFrame();
+      }, Math.max(0, due - performance.now() - 3));
+    }
   }
 
   function paint(changed, scale, left, top) {
@@ -850,7 +939,7 @@
   }
 
   const art = new Image(), parts = new Image();
-  Promise.all([art, parts].map((image) => new Promise((done) => { image.onload = done; }))).then(() => {
+  function initRenderer() {
     try {
       setup(art);
     } catch (error) {
@@ -858,26 +947,57 @@
       gl = null;
       ready = true;
     }
-  });
+    refresh();
+  }
+  Promise.all([art, parts].map((image) => new Promise((done) => { image.onload = done; }))).then(initRenderer);
   art.src = window.CATGIRL_ART;
   parts.src = window.CATGIRL_PARTS;
-  view3d.addEventListener('webglcontextlost', (event) => { event.preventDefault(); ready = false; });
-  view3d.addEventListener('webglcontextrestored', () => setup(art));
+  window.addEventListener('resize', refresh);
+  view3d.addEventListener('webglcontextlost', (event) => {
+    event.preventDefault();
+    gl = null;
+    view3d.hidden = true;
+    refresh();
+    if (visible && ready) {
+      const scale = view3d.height / VISIBLE * view.zoom / 100;
+      drawMarks(scale, view3d.width * (0.5 + view.x / 100) - CX * scale, 4 * scale - view3d.height * view.y / 100, 0);
+    }
+  });
+  view3d.addEventListener('webglcontextrestored', initRenderer);
 
   const api = window.BuiltinCharacter = {
     show(on) {
-      host.style.display = on ? 'block' : 'none';
-      if (on && !visible) {
-        visible = true;
-        last = performance.now();
-        requestAnimationFrame(frame);
-      }
+      if (on === visible) return;
       visible = on;
+      host.style.display = on ? 'block' : 'none';
+      if (on) {
+        wake();
+        last = performance.now();
+        refresh();
+      } else {
+        clearTimeout(waitId);
+        waitId = null;
+        cancelAnimationFrame(frameId);
+        frameId = null;
+        clearTimeout(nextLine);
+        gesture = null;
+      }
     },
-    setView(value) { view = value; },
-    setFocus(x, y) { target = { x, y }; },
-    setMood(value) { mood = value || ''; },
+    setView(value) { view = value; refresh(); },
+    setFocus(x, y) {
+      if (!gameIdle && (target.x !== x || target.y !== y)) wake();
+      target = { x, y };
+    },
+    setMood(value) { mood = value || ''; wake(); },
+    setSpeaking(value) { speaking = value; wake(); },
+    setBackground(value) { background = value; if (!value) refresh(); },
+    setGameIdle(value) {
+      if (gameIdle === value) return;
+      gameIdle = value;
+      refresh();
+    },
     setSleeping(value) {
+      wake();
       sleeping = value;
       if (!value) return;
       clearTimeout(nextLine);
@@ -893,7 +1013,12 @@
       clearTimeout(nextLine);
       perform(on ? 'think' : null, on ? 60000 : 0);
     },
-    setFps(fps) { interval = 1000 / fps; },
+    setFps(fps) {
+      if (interval !== 1000 / fps) {
+        interval = 1000 / fps;
+        refresh();
+      }
+    },
     set mouth(reader) { getMouth = reader; },
   };
 })();

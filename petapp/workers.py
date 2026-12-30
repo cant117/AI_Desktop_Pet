@@ -6,8 +6,8 @@ import time
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from .llm import Cancelled, LLMClient, LLMError
-from .local_ai import install
+from .diary import NOTE_TITLE, diary_batches, keyword_row, picked_rows
+from .llm import Cancelled, RECALL_TIMEOUT, LLMClient, LLMError, runs_locally
 from .memory import diary_prompt, parse_diary
 from .text import MOOD_INSTRUCTION, clean_reply
 from .tools import (
@@ -58,6 +58,7 @@ class ChatWorker(QThread):
       remember=None,
       tool_request="",
       name="",
+      recall_request=None,
   ):
     """runner 為 None 時不提供工具；remember 是寫進對話記錄的簡短版本。
 
@@ -65,6 +66,9 @@ class ChatWorker(QThread):
     """
     super().__init__()
     self._tool_request = tool_request
+    self._recall_request = recall_request
+    self._recalled = threading.Event()
+    self.recalled = None
     self._name = name
     self.remember = remember or prompt
     self._prompt = prompt
@@ -82,7 +86,52 @@ class ChatWorker(QThread):
 
   def cancel(self):
     self._cancelled = True
+    self._recalled.set()
     self._client.cancel()
+
+  def _search_again(self):
+    query, journal, today, notes = self._recall_request
+    deadline = time.monotonic() + RECALL_TIMEOUT
+    client = LLMClient(self._profile)
+    if client.kind == "ollama":
+      client.match_chat_context(
+          self._system, self._history + [self._message()], self._max_tokens,
+          self._runner.definitions() if self._runner else None,
+      )
+    result = []
+
+    def search():
+      try:
+        if runs_locally(self._profile):
+          selected = []
+          for listing, rows in diary_batches(journal, notes.entries):
+            if self._recalled.is_set() or time.monotonic() >= deadline:
+              return
+            selected = picked_rows(client.pick_diary(self.remember, listing), rows)
+            if selected:
+              break
+        else:
+          words = client.keywords(query)
+          entry = keyword_row(journal, words, query, today)
+          selected = [entry] if entry else []
+        result.append(selected)
+      except Exception:
+        pass  # 搜尋失敗仍照常聊天
+      finally:
+        self._recalled.set()
+
+    threading.Thread(target=search, daemon=True).start()
+    if not self._recalled.wait(max(0, deadline - time.monotonic())) or self._cancelled:
+      self._recalled.set()
+      client.cancel()
+      return
+    if not result or time.monotonic() > deadline:
+      return
+    entries = result[0]
+    self.recalled = (self.remember, query, today, runs_locally(self._profile)), journal, entries
+    if entries:
+      clock = self._prompt.partition(NOTE_TITLE)[0]
+      self._prompt = clock + notes.prompt(self.remember, today, journal, entries)
 
   def _message(self) -> dict:
     if not self._image:
@@ -139,8 +188,17 @@ class ChatWorker(QThread):
 
   def run(self):
     try:
+      if self._cancelled:
+        return
       if self._tool_request and self._runner:
         self._use_tools_first()
+      elif self._recall_request:
+        try:
+          self._search_again()
+        except Exception:
+          pass  # 額外搜尋不可阻止原本的請求
+      if self._cancelled:
+        return
       raw = self._client.chat(
           self._system,
           self._history + [self._message()],
@@ -166,6 +224,8 @@ class DiaryWorker(QThread):
 
   def __init__(self, profile, *details):
     super().__init__()
+    self.discarded = False
+    self.owner = None
     self._client = LLMClient(profile)
     self._system, self._prompt = diary_prompt(*details)
 
@@ -287,17 +347,18 @@ class TaskWorker(QThread):
       self.failed.emit(f"{type(e).__name__}: {e}")
 
 
-class BrainDownload(QThread):
-  """下載內建大腦。關閉桌寵或按取消都會保留進度，下次接著下載。"""
+class FileDownload(QThread):
+  """下載內建大腦或本機配音。關閉桌寵或按取消都會保留進度，下次接著下載。"""
 
   progress = pyqtSignal(object, object)  # 位元組會超過 32 位元整數
   succeeded = pyqtSignal()
   failed = pyqtSignal(str)
   cancelled = pyqtSignal()
 
-  def __init__(self, model: str):
+  def __init__(self, install):
+    """install(progress, cancelled) 負責下載和核對。"""
     super().__init__()
-    self.model = model
+    self._install = install
     self._cancelled = False
     self._shown = 0.0
 
@@ -312,7 +373,7 @@ class BrainDownload(QThread):
 
   def run(self):
     try:
-      install(self.model, self._on_progress, lambda: self._cancelled)
+      self._install(self._on_progress, lambda: self._cancelled)
       self.succeeded.emit()
     except Cancelled:
       self.cancelled.emit()

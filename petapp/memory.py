@@ -9,7 +9,8 @@ import uuid
 from .companion import parse_birthday, planned_event
 from .config import REMINDER_FILE, read_json, write_json
 from .diary import (
-    asks_fact, day_label, is_event, is_grounded, is_over, pin_dates, query_words, statements, transcript,
+    _features, day_label, fact_key, is_event, is_grounded, is_over, match_score,
+    mentioned_days, pin_dates, query_words, statements, transcript,
     verified_entry,
 )
 
@@ -35,30 +36,50 @@ def clean_memory(data) -> dict:
   return result
 
 
-_IMPORTANT = re.compile(r"生日|名字|叫我|姓名|過敏|家人|寵物|禁忌|務必|一定要記")
+_IMPORTANT = re.compile(r"生日|名字|我叫|叫我|姓名|過敏|家人|父母|爸|媽|哥|姐|姊|弟|妹|寵物|禁忌|務必|一定要記")
 _MOOD = re.compile(r"緊張|擔心|難過|開心|焦慮|失落|沮喪|壓力|煩惱|心情|好累|好轉|好多了|放心了")
 
 
-def select_memory(data: dict, today: date, query="", stats=None, cares=None) -> dict:
+def select_memory(data: dict, today: date, query="", stats=None, cares=None, *, related_only=False) -> dict:
   """儲存和提示分開，相關性優先，反覆確認、近期和重要資訊加權。"""
   stats, cares = stats or {}, cares or {}
-  wanted = {w for w, weight in query_words(query).items() if weight >= 0.5}
+  wanted = query_words(query)
+  if related_only and not wanted:
+    return {field: [] for field in MEMORY_FIELDS}
+  span = mentioned_days(query, today) if related_only else None
+  recent = bool(re.search("最近|這幾天|前幾天", query))
   selected = {}
+  seen = set()
   for field, (_, limit) in MEMORY_FIELDS.items():
     ranked = []
-    for index, item in enumerate(data.get(field, [])):
+    items = data.get(field, [])
+    order = range(len(items))
+    if related_only:
+      order = sorted(order, key=lambda i: (stats.get(items[i], {}).get("day", ""), i), reverse=True)
+    for index in order:
+      item = items[index]
       info = stats.get(item, {})
+      if related_only:
+        key = fact_key(item) or item
+        if key in seen:
+          continue
+        seen.add(key)
+      hits = match_score(wanted, _features(item), query) if wanted else 0
+      if related_only and not hits:
+        continue
       last = date.fromisoformat(info["day"]) if info else None
+      if span and not recent and not (last and span[0] <= last <= span[1]):
+        continue  # 沒有日期根據，不能拿現在的印象回答指定那天的事。
       age = max(0, (today - last).days) if last else None
-      lowered = item.lower()
-      hits = sum(word in lowered for word in wanted)
       score = hits * 20 + 5 * bool(_IMPORTANT.search(item)) + min(4, info.get("count", 0))
       if age is not None:
         score += 3 / (1 + age / 7)
       if field == "notes":
         if cares.get(item) == "done":
           continue
-        if age is not None and age > 3 and _MOOD.search(item) and item not in cares:
+        # 追問最近的感受時可回看一週，排版時會標明是哪一天。
+        mood_days = 7 if related_only and recent else 3
+        if age is not None and age > mood_days and _MOOD.search(item) and item not in cares:
           continue
         if is_over(item, today):
           score -= 8
@@ -70,7 +91,7 @@ def select_memory(data: dict, today: date, query="", stats=None, cares=None) -> 
     remaining = {"profile": 380, "habits": 300, "games": 200, "notes": 260}[field]
     selected[field] = []
     for _, _, item in sorted(ranked, reverse=True):
-      if len(selected[field]) >= limit:
+      if len(selected[field]) >= (min(limit, 3) if related_only else limit):
         break
       if len(item) <= remaining:
         selected[field].append(item)
@@ -78,13 +99,39 @@ def select_memory(data: dict, today: date, query="", stats=None, cares=None) -> 
   return selected
 
 
-def memory_prompt(data: dict, today: date = None, query="", stats=None, cares=None) -> str:
-  data = select_memory(data, today or date.today(), query, stats, cares)
-  if asks_fact(query):
-    words = [w for w, weight in query_words(query).items() if weight >= 0.5]
-    related = {k: [s for s in group if any(w in s.lower() for w in words)] for k, group in data.items()}
-    if any(related.values()):
-      data = related
+def note_facts(data: dict, query: str, stats: dict) -> list:
+  """小本子直接照欄位順序列完。超過總字數才排序，不套用固定提示的各欄上限。"""
+  items = list(dict.fromkeys(s for field in MEMORY_FIELDS for s in data.get(field, ()) if s.strip()))
+  left = 600
+  if sum(map(len, items)) > left:
+    wanted = query_words(query)
+
+    def rank(item):
+      info = stats.get(item, {})
+      return (match_score(wanted, _features(item), query), bool(_IMPORTANT.search(item)),
+              info.get("day", ""), info.get("count", 0))
+
+    # 同分時讓各欄的前幾項優先。
+    order = {s: i for field in MEMORY_FIELDS for i, s in enumerate(data.get(field, ()))}
+    items.sort(key=lambda s: (rank(s), -order[s]), reverse=True)
+  facts = []
+  for item in items:
+    if len(item) <= left:
+      facts.append((stats.get(item, {}).get("day", ""), item))
+      left -= len(item)
+  return facts
+
+
+def memory_prompt(data: dict, today: date = None, stats=None, cares=None) -> str:
+  data = select_memory(data, today or date.today(), stats=stats, cares=cares)
+  return format_memory(data, today, stats)
+
+
+def format_memory(data: dict, today: date, stats: dict) -> str:
+  """選過的印象直接排版，避免重算排序或把空欄位也送給模型。"""
+  if not any(data.values()):
+    return ""
+  data = data.copy()
   if today:
     notes = []
     for note in data["notes"]:
@@ -96,16 +143,11 @@ def memory_prompt(data: dict, today: date = None, query="", stats=None, cares=No
         notes.append(note)
     data["notes"] = notes
 
-  def join(field, separator, fallback):
-    return separator.join(data.get(field, [])) or fallback
-
+  lines = [f"- {MEMORY_FIELDS[k][0]}：{'；'.join(items)}" for k, items in data.items() if items]
   return (
       "【對主人的長期印象與記憶本】：\n"
-      f"- 關於主人：{join('profile', '；', '尚不明確')}\n"
-      f"- 主人的習慣偏好：{join('habits', '、', '尚不明確')}\n"
-      f"- 常玩遊戲與活動：{join('games', '、', '尚無常玩遊戲記錄')}\n"
-      f"- 近期互動與心情備忘：{join('notes', '；', '暫無特殊備忘')}\n"
-      "（與話題有關才提起。以主人最新的更正為準，舊日記只代表當時。心情可能已變，"
+      + "\n".join(lines) +
+      "\n（與話題有關才提起。以主人最新的更正為準，舊日記只代表當時。心情可能已變，"
       "主人傾訴時先聽他說，沒有把握就詢問，別把朋友或你自己的事當成主人的。）"
   )
 
@@ -113,7 +155,8 @@ def memory_prompt(data: dict, today: date = None, query="", stats=None, cares=No
 def diary_prompt(name: str, persona: str, memory: dict, turns: list, day: date) -> tuple:
   """回傳 (系統提示, 訊息)，請角色把這段對話寫成日記並更新印象。"""
   weekday = "一二三四五六日"[day.weekday()]
-  memory = select_memory(memory, day, " ".join(s for _, s, _ in turns if not is_event(s)))
+  topic = " ".join(s for _, s, _ in turns if not is_event(s))
+  memory = select_memory(memory, day, topic)
   return (
       f"你是「{name}」，正在寫自己的日記。你的個性：\n{persona[:600]}\n\n只輸出 JSON，不要輸出其他文字。",
       f"今天是 {day_label(day)}（星期{weekday}）。\n\n"

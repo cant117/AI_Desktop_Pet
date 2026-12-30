@@ -27,7 +27,7 @@ from PyQt6.QtCore import QPoint
 from PyQt6.QtWidgets import QApplication
 import requests
 
-from petapp import llm, local_ai, system, tts, weather
+from petapp import llm, local_ai, panel, system, tts, weather
 from petapp.bond import DAILY_CAP, Bond
 from petapp import companion, gomoku, relation, stories
 from petapp.brain import Brain, is_bedtime
@@ -54,7 +54,7 @@ from petapp.llm import Cancelled, LLMClient, LLMError, is_ollama
 from petapp import diary
 from petapp.memory import ReminderStore, check_changes, first_due, memory_prompt, merge_memory, parse_diary, select_memory
 from petapp.pet_window import PetWindow
-from petapp.persona import DEFAULT_CARD, clean_card, doing, from_file, to_file
+from petapp.persona import CHAT_NOTE, DEFAULT_CARD, clean_card, doing, from_file, to_file
 from petapp.state import StateStore
 from petapp.text import (
     SentenceSplitter,
@@ -65,7 +65,7 @@ from petapp.text import (
     to_traditional,
     with_mood,
 )
-from petapp.tools import TOOLS, ToolRunner, may_need_tool, obvious_tools, spoken_repeat, wants_action, wants_focus
+from petapp.tools import TOOL_NOTE, TOOLS, ToolRunner, may_need_tool, obvious_tools, spoken_repeat, wants_action, wants_focus
 from petapp.workers import ChatWorker
 from petapp.voice import MAX_SPOKEN, TOO_LONG, Line, brighten, mouth_envelope
 
@@ -126,6 +126,93 @@ def openai_text(*parts, finish="stop"):
 
 
 class LLMTest(unittest.TestCase):
+
+  def test_short_keyword_request(self):
+    for provider in ("openai", "anthropic", "ollama"):
+      client = LLMClient(new_profile(provider, model="m", api_key="測試"))
+      with mock.patch.object(client, "_request", return_value={"text": "昆蟲、甲蟲"}) as request:
+        self.assertEqual(client.keywords("那次在哪找到的？"), "昆蟲、甲蟲")
+        body = request.call_args.args[0]
+        self.assertNotIn("tools", body)
+        self.assertEqual(body["messages"][-1]["content"], "那次在哪找到的？")
+        self.assertNotIn("曉妤", str(body))
+        self.assertIn("同義詞", str(body))
+        options = body.get("options", body)
+        self.assertEqual(options["temperature"], 0)
+        self.assertEqual(options.get("num_predict", options.get("max_tokens")), 40)
+
+  def test_keyword_context_matches_long_chat(self):
+    profile = new_profile("ollama", model="m")
+    short = LLMClient(profile)
+    messages = [{"role": "user", "content": "歷史訊息" * 2400}]
+    short.match_chat_context("原本人設", messages, 300, None)
+    with mock.patch.object(short, "_request", return_value={"text": "烘焙"}) as request:
+      short.keywords("以前學過什麼？")
+      body = request.call_args.args[0]
+      self.assertEqual(body["options"]["num_ctx"], 16384)
+      self.assertNotIn("歷史訊息", str(body))
+      self.assertNotIn("原本人設", str(body))
+      self.assertNotIn("num_ctx", str(profile))
+
+  def test_rewrite_fallback(self):
+    for case in ("成功", "取消改寫", "連線失敗", "逾時", "取消對話"):
+      with self.subTest(case=case):
+        query = "我上次去哪裡看小生物？"
+        today = date(2026, 3, 4)
+        journal = {"2025-02-02": "在林場發現獨角仙", "2025-02-03": "洗了窗簾"}
+        entries = [(f"2026-02-0{i}", f"[09:00] 試種花草第{i}次") for i in range(1, 7)]
+        journal.update(entries)
+        notes = diary.Notes([("", "原有資料")], entries, [], 6)
+        initial = "（現在是 下午）\n" + notes.prompt(query, today, journal)
+        words = "獨角仙、瓢蟲、觀察、昆蟲、甲蟲、捉蟲"
+        request = (query, journal, today, notes)
+        worker = ChatWorker({}, "人設", [], initial, None, 90, 0.7, remember=query, recall_request=request)
+        worker._client = mock.Mock()
+        worker._client.chat.return_value = "好的"
+        entered, release = threading.Event(), threading.Event()
+
+        def rewrite(text):
+          entered.set()
+          if case in ("逾時", "取消對話"):
+            release.wait(2)
+          if case == "取消改寫":
+            raise Cancelled()
+          if case == "連線失敗":
+            raise LLMError("離線")
+          return words
+
+        with mock.patch("petapp.workers.LLMClient") as client, mock.patch(
+            "petapp.workers.RECALL_TIMEOUT", 0.08 if case == "逾時" else 2):
+          short = client.return_value
+          short.keywords.side_effect = rewrite
+          short.cancel.side_effect = release.set
+          worker.start()
+          if case == "取消對話":
+            self.assertTrue(entered.wait(1))
+            worker.cancel()
+          self.assertTrue(worker.wait(1000))
+          release.set()
+          short.keywords.assert_called_once_with(query)
+          short.pick_diary.assert_not_called()
+          if case in ("逾時", "取消對話"):
+            short.cancel.assert_called_once()
+          if case == "取消對話":
+            worker._client.chat.assert_not_called()
+            continue
+          worker._client.chat.assert_called_once()
+          prompt = worker._client.chat.call_args.args[1][-1]["content"]
+          if case == "成功":
+            self.assertTrue(prompt.startswith("（現在是 下午）\n【你記得的主人的事】\n"))
+            self.assertIn("- 原有資料\n", prompt)
+            self.assertIn("- 395 天前，在林場發現獨角仙\n", prompt)
+            self.assertEqual(prompt.count("試種花草"), 5)
+            self.assertNotIn("[09:00]", prompt)
+            self.assertEqual(prompt.partition("\n\n")[2], initial.partition("\n\n")[2])
+            self.assertNotIn("瓢蟲", prompt)
+            self.assertNotIn("窗簾", prompt)
+          else:
+            self.assertEqual(prompt, initial)
+          self.assertEqual(worker.remember, query)
 
   def serve(self, *replies, **profile):
     llm._quirks.clear()
@@ -686,6 +773,9 @@ class LocalTest(unittest.TestCase):
       self.assertIsNone(diary.mentioned_days(text, today), text)
 
   def test_diary_recall(self):
+    def recalled(*args):
+      return "\n".join(s for _, s in diary.recall_rows(*args, notes=False))
+
     today = date(2026, 12, 26)
     journal = {}
     for day, text in (
@@ -702,26 +792,24 @@ class LocalTest(unittest.TestCase):
         ("我今天要做什麼？", "報告"),
         ("昨天聊了什麼", "報告"),
     ):
-      self.assertIn(answer, diary.recall(journal, text, today), text)
+      self.assertIn(answer, recalled(journal, text, today), text)
     diary.add_entry(journal, "2026-12-10", "20:30", "屋頂用紅色的磚。")
-    self.assertIn("磚", diary.recall(journal, "minecraft 好好玩", today))  # 同一天的下一段
-    self.assertEqual(diary.recall(journal, "你好呀", today), "")
+    self.assertIn("磚", recalled(journal, "minecraft 好好玩", today))  # 同一天的下一段
+    self.assertEqual(recalled(journal, "你好呀", today), "")
     facts = ["12月30日要交專題報告", "養過一隻倉鼠"]
-    for text, known, hint in (
-        ("你記得我的手機型號嗎", facts, "沒有找到"),
-        ("昨天聊了什麼", facts, "那天的日記是空的"),
-        ("我生日是哪一天", facts, "不知道主人的生日"),
-        ("我生日是哪一天", ["生日是5月3日"], "5月3日"),
-        ("我專題什麼時候要交", facts, "12月30日"),
-        ("我養過什麼動物你記得嗎", facts, "倉鼠"),
-        ("今天是我生日", facts, ""),
-        ("你生日是哪一天", facts, ""),
-        ("你好呀", facts, ""),
+    for text, known, answer in (
+        ("你記得我的手機型號嗎", facts, ""), ("昨天聊了什麼", facts, ""),
+        ("我生日是哪一天", facts, ""), ("我生日是哪一天", ["生日是5月3日"], "5月3日"),
+        ("我專題什麼時候要交", facts, "12月30日"), ("我養過什麼動物你記得嗎", facts, "倉鼠"),
     ):
-      self.assertEqual(diary.recall({}, text, today), "")
-      note = diary.unsure(text, "", known, "", today)
-      self.assertTrue(hint in note and bool(hint) == bool(note), (text, note))
-    self.assertEqual(diary.unsure("昨天聊了什麼", "有找到", [], "", today), "")
+      self.assertEqual(recalled({}, text, today), "")
+      self.assertTrue(diary.asks_owner(text))
+      prompt = diary.Notes([("", s) for s in known], [], [], 6).prompt(text, today, {})
+      self.assertIn("上面真的沒寫才說不記得，不能猜", prompt)
+      if answer:
+        self.assertIn(answer, prompt.partition("主人問：")[0])
+    for text in ("今天是我生日", "你生日是哪一天", "你好呀"):
+      self.assertFalse(diary.asks_owner(text))
     self.assertIn("報告", diary.recent(journal, today))
     self.assertNotIn("布丁", diary.recent(journal, today))
     for i in range(400):
@@ -730,7 +818,7 @@ class LocalTest(unittest.TestCase):
     self.assertIn("第0段", journal["2026-12-26"])
     self.assertLess(len(diary.recent(journal, today)), diary.RECENT_CHARS + 80)
     self.assertTrue(journal["2026-12-26"].endswith("第399段" + "字" * 20))
-    self.assertLess(len(diary.recall(journal, "今天聊了什麼", today)), 900)
+    self.assertLess(len(recalled(journal, "今天聊了什麼", today)), 900)
 
   def test_state_is_separate_for_each_character(self):
     store = StateStore(self.path("s.json"))
@@ -752,6 +840,43 @@ class LocalTest(unittest.TestCase):
     open(self.path("empty.json"), "w").close()  # 空白檔案不能讓程式壞掉
     store.adopt_legacy_memory("c", self.path("empty.json"))
     self.assertEqual(StateStore(self.path("empty.json")).get("c")["journal"], {})
+
+  def test_first_run_voice_is_opt_in_and_existing_choice_survives(self):
+    path, key = self.path("new.json"), self.path("none.txt")
+    config = Config(path, key)
+    self.assertFalse(config["voice"]["enabled"])
+    config["voice"]["enabled"] = True
+    config.save()
+    self.assertTrue(Config(path, key)["voice"]["enabled"])
+
+  def test_invalid_settings_are_preserved(self):
+    path = self.path("bad.json")
+    for value in ('{', '{"profiles":{}}', '{"appearance":null}'):
+      with open(path, "w", encoding="utf8") as f:
+        f.write(value)
+      with self.assertRaises(OSError):
+        Config(path, self.path("none.txt"))
+      with open(path, encoding="utf8") as f:
+        self.assertEqual(f.read(), value)
+
+  def test_recovery_prompt_defaults_to_preserving_the_file(self):
+    import pet
+    path = self.path("broken.json")
+    store = StateStore(path)
+    store.get("a")["memory"]["notes"] = ["虛構的讀書會"]
+    store.save()
+    with open(path, "w", encoding="utf8") as f:
+      f.write("{")
+    store = StateStore(path)
+    buttons = pet.QMessageBox.StandardButton
+    with mock.patch.object(pet, "StateStore", return_value=store), \
+         mock.patch.object(pet.QMessageBox, "question", side_effect=[buttons.No, buttons.Yes]) as question, \
+         mock.patch.object(pet.QMessageBox, "information"):
+      self.assertIsNone(pet.open_states())
+      self.assertEqual(question.call_args.args[-1], buttons.No)
+      with open(path, encoding="utf8") as f:
+        self.assertEqual(f.read(), "{")
+      self.assertEqual(pet.open_states().get("a")["memory"]["notes"], ["虛構的讀書會"])
 
   def test_simplified_leak_is_converted(self):
     self.assertEqual(clean_reply("买东西要花钱，别记错块数[開心]")[0], "買東西要花錢，別記錯塊數")
@@ -1092,6 +1217,7 @@ class LocalAITest(unittest.TestCase):
       files["/m.gguf"] = bytes(3 << 20)
     for name, value in (
         ("BRAIN_DIR", os.path.join(folder.name, "大腦")),
+        ("VOICE_DIR", os.path.join(folder.name, "配音")),
         ("ENGINE", item("engine", "/e.zip")),
         ("MODELS", {"m": model}),
     ):
@@ -1179,10 +1305,37 @@ class LocalAITest(unittest.TestCase):
       when, repeat = due("星期天下午三點提醒我")
       self.assertEqual((when.isoweekday(), repeat), (7, ""))
       when, _ = due("明天下午三點提醒我", weekday=5)  # 主人沒說過星期，不採用
-      self.assertLessEqual(when - datetime.now(), timedelta(days=1))
+      self.assertLessEqual(when - datetime.now(), timedelta(days=2))
       when, _ = due("下週三下午三點提醒我")
       self.assertEqual(when.isoweekday(), 3)
       self.assertNotEqual(when.isocalendar()[:2], datetime.now().isocalendar()[:2])
+
+  def test_tomorrow_is_not_today(self):
+    def due(now, request, clock):
+      class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+          return cls.fromisoformat(now)
+      with (
+          tempfile.TemporaryDirectory() as folder,
+          mock.patch("petapp.tools.datetime", Clock), mock.patch("petapp.memory.datetime", Clock),
+      ):
+        store = ReminderStore(os.path.join(folder, "r.json"))
+        ToolRunner({}, None, store, request=request)("set_reminder", {"content": "x", "time": clock})
+        return store.items()[0]["due"][:16]
+
+    for now, request, clock, expected in (
+        ("2026-12-30T10:00", "明天晚上八點提醒我倒垃圾", "20:00", "2026-12-31T20:00"),
+        ("2026-12-30T10:00", "幫我記得明晚8點倒垃圾", "20:00", "2026-12-31T20:00"),
+        ("2026-12-30T22:00", "明天早上九點叫我", "09:00", "2026-12-31T09:00"),
+        ("2026-12-30T10:00", "後天提醒我下午三點看牙醫", "15:00", "2027-01-01T15:00"),
+        ("2026-12-30T10:00", "大後天下午三點提醒我", "15:00", "2027-01-02T15:00"),
+        ("2026-12-30T02:00", "明天早上九點提醒我", "09:00", "2026-12-30T09:00"),  # 還沒睡，指睡醒之後
+        ("2026-12-30T10:00", "今晚八點提醒我準備明天的便當", "20:00", "2026-12-30T20:00"),
+        ("2026-12-30T10:00", "晚上八點提醒我明天要交作業", "20:00", "2026-12-30T20:00"),
+        ("2026-12-30T10:00", "每天早上八點叫我", "08:00", "2026-12-31T08:00"),
+    ):
+      self.assertEqual(due(now, request, clock), expected, (now, request))
 
   def test_obvious_requests_do_not_depend_on_the_model(self):
     for text, calls in (
@@ -1219,9 +1372,16 @@ class LocalAITest(unittest.TestCase):
         talk()  # 已經說出一半就不重來，免得重複念
 
   def test_wants_action(self):
-    for text in ("十分鐘後提醒我喝水", "幫我打開 YouTube", "我要專心讀書", "電腦好卡"):
+    for text in (
+        "十分鐘後提醒我喝水", "幫我打開 YouTube", "我要專心讀書", "電腦好卡",
+        "幫我記得晚上八點倒垃圾", "幫我記一下 20:30 要開會", "記得明天早上九點要交作業", "曉妤，記得半小時後關火",
+        "別讓我忘了三點要吃藥", "我怕會忘記十分鐘後關瓦斯",
+    ):
       self.assertTrue(wants_action(text), text)
-    for text in ("你好", "今天好累", "台灣最高的山是哪座？"):
+    for text in (
+        "你好", "今天好累", "台灣最高的山是哪座？", "幫我記得我喜歡貓", "你還記得我幾點睡嗎",
+        "你記得我昨天八點在做什麼嗎", "我記得八點有節目", "幫我記得我昨天八點就睡了",
+    ):
       self.assertFalse(wants_action(text), text)
 
 
@@ -1369,6 +1529,24 @@ class BrainTest(unittest.TestCase):
     self.brain.close()
     self.temp.cleanup()
 
+  def test_groq_button_switches_only_after_key(self):
+    self.brain.warm_up = lambda: None
+    page = panel.ApiPage(self.brain)
+    with mock.patch("petapp.panel.QTimer.singleShot"):
+      page.groq.click()
+      groq = self.brain.config["profiles"][-1]
+      self.assertEqual(groq["provider"], "groq")
+      self.assertEqual(self.brain.config["chat_profile"], "x")  # 還沒有金鑰，先維持原本的大腦
+      page.key.setText("test-key")
+      page._save_form()
+      self.assertEqual(self.brain.config["chat_profile"], groq["id"])
+      self.assertEqual(page.chat_combo.currentData(), groq["id"])
+      page.chat_combo.setCurrentIndex(page.chat_combo.findData("x"))
+      page._save_usage()
+      page.groq.click()  # 已經有金鑰就直接換，也不會重複新增
+      self.assertEqual(self.brain.config["chat_profile"], groq["id"])
+      self.assertEqual(len(self.brain.config["profiles"]), 2)
+
   def test_waits_for_a_pause(self):
     self.brain._on_idle()
     self.idle = 1
@@ -1383,6 +1561,237 @@ class BrainTest(unittest.TestCase):
     self.brain.check_presence()
     self.assertEqual(len(self.asked), 1)  # 說過就等下一次
 
+  def test_warm_up_and_chat_share_prefix(self):
+    brain = self.brain
+    del brain._ask
+    brain.bond.data["mood"] = 51  # 六輪對話都在同一心情區間，跨區間另測。
+    brain.set_memory({**brain.memory, "habits": ["喜歡吃金桔", "不喜歡吃柚子"]})
+    brain.journal["2026-03-04"] = "在南投種金桔"
+    brain._remember("我在練字", "好呀")
+    history = list(brain.history)
+    with mock.patch.object(brain, "launch") as launch, mock.patch.object(LLMClient, "warm_up") as warm, \
+        mock.patch("petapp.brain._logical_day", return_value=date(2026, 3, 6)), \
+        mock.patch("petapp.brain.now_text", return_value="測試時間"):
+      brain.warm_up()
+      launch.call_args.args[0].run()
+      system, tools = warm.call_args.args
+      for provider in ("ollama", "openai", "anthropic"):
+        brain.config["profiles"][0] = new_profile(provider, id="x", model="m", api_key="測試")
+        brain.send("記得我喜歡吃金桔嗎？")
+        worker = brain._chat
+        self.assertEqual(worker._system, system)
+        self.assertEqual(worker._runner.definitions(), tools)
+        self.assertEqual(worker._history, history)
+        self.assertIn("金桔", system)
+        self.assertIn("柚子", system)
+        self.assertIn("【目前關係】", system)
+        self.assertNotIn("【目前關係】", worker._prompt)
+        self.assertIn("喜歡吃金桔", worker._prompt)
+        self.assertIn("南投", worker._prompt)
+        self.assertEqual(worker._prompt, (
+            "（現在是 測試時間）\n【你記得的主人的事】\n- 喜歡吃金桔\n- 不喜歡吃柚子\n"
+            "- 前天，在南投種金桔\n\n主人問：「記得我喜歡吃金桔嗎？」\n"
+            "（「我」是主人。答案在上面就直接說出來，上面真的沒寫才說不記得，不能猜。"
+            "用你平常的語氣說一兩句，全部用台灣繁體中文，最後加一個神情標記。）"
+        ))
+        self.assertEqual(worker.remember, "記得我喜歡吃金桔嗎？")
+        brain.send("嗨嗨")
+        self.assertEqual(brain._chat._system, system)
+        self.assertNotIn("背景資料", brain._chat._prompt)
+        self.assertNotIn(diary.NOTE_TITLE, brain._chat._prompt)
+        self.assertEqual(CHAT_NOTE in brain._chat._prompt, provider == "ollama")
+        self.assertNotIn("金桔", brain._chat._prompt)
+        self.assertEqual(brain.history, history)
+
+  def test_stable_core_and_mood(self):
+    b = self.brain
+    day = date(2026, 4, 9)
+    b.journal.update({"2026-04-06": "登上大雪山", "2026-04-01": "看見黑熊"})
+    b.memory["profile"][:] = ["我叫季風", "弟弟是記者", "對螃蟹過敏"]
+    b.memory["habits"][:] = ["愛喝冬瓜茶"]
+    b.memory["notes"][:] = ["打算練書法"]
+    with mock.patch("petapp.brain._logical_day", return_value=day) as clock:
+      core = b._system_prompt()
+      for phrase in ("季風", "記者", "螃蟹", "冬瓜茶", "練書法", "大雪山"):
+        self.assertIn(phrase, core)
+      self.assertNotIn("黑熊", core)
+      self.assertNotIn("/100", core)
+      b.bond.data.update(affinity=38, mood=61)
+      self.assertEqual(core, b._system_prompt())
+      b.bond.data["mood"] = 85
+      happy = b._system_prompt()
+      self.assertNotEqual(happy, core)
+      b.bond.data["affinity"] = 50
+      self.assertNotEqual(b._system_prompt(), happy)
+      b.memory["games"].append("練太極")
+      self.assertIn("練太極", b._system_prompt())
+      b.journal["2026-04-09"] = "澆花"
+      self.assertIn("澆花", b._system_prompt())
+      clock.return_value = day + timedelta(days=1)
+      self.assertNotIn("大雪山", b._system_prompt())
+
+  def test_question_context_and_rewrite_gate(self):
+    b = self.brain
+    b.memory["profile"][:] = ["名字叫文欣", "手工製作木笛"]
+    b.memory["habits"][:] = ["喜歡聽民謠"]
+    b.journal["2025-01-01"] = "搭夜車去山裡看流星"
+    for text in ("嗨嗨", "我該吃什麼好呢", "替我打開瀏覽器", "你喜歡聽什麼"):
+      b.send(text)
+      prompt, extra = self.asked[-1]
+      self.assertNotIn("背景資料", prompt)
+      self.assertNotIn(diary.NOTE_TITLE, prompt)
+      self.assertEqual(CHAT_NOTE in prompt, not wants_action(text))
+      self.assertFalse(extra.get("recall_request"))
+    b.send("還記得我喜歡聽哪種音樂嗎？")
+    prompt, extra = self.asked[-1]
+    self.assertIn("民謠", prompt)
+    self.assertIn("- 名字叫文欣\n", prompt)
+    self.assertNotIn(CHAT_NOTE, prompt)
+    self.assertFalse(extra.get("recall_request"))
+    b.send("我上次搭夜車去哪？")
+    self.assertIn("流星", self.asked[-1][0])
+    self.assertFalse(self.asked[-1][1].get("recall_request"))
+    b.send("我擅長哪種工藝？")
+    prompt, extra = self.asked[-1]
+    self.assertIn("木笛", prompt)
+    self.assertIn("文欣", prompt)
+    self.assertIn("民謠", prompt)
+    self.assertNotIn("沒有紀錄", prompt)
+    self.assertTrue(extra["recall_request"])
+    b.send("我上次觀星去了哪座高地？")
+    prompt, extra = self.asked[-1]
+    self.assertIn("不能猜。", prompt)
+    self.assertIn("木笛", prompt)
+    self.assertTrue(extra["recall_request"])
+    b.journal.clear()
+    self.assertTrue(extra["recall_request"][1])
+
+  def test_weak_recall_keeps_best_diary_and_all_fields(self):
+    b = self.brain
+    b.memory["profile"][:] = ["我是潛水教練"]
+    b.memory["notes"][:] = ["準備考船照"]
+    b.journal.update({"2025-10-01": "爸爸去郊遊", "2025-10-02": "爸爸烤了麵包"})
+    b.send("我爸之前去哪裡修理東西？")
+    prompt, extra = self.asked[-1]
+    self.assertIn("教練", prompt)
+    self.assertIn("船照", prompt)
+    self.assertIn("麵包", prompt)
+    self.assertIn("郊遊", prompt)
+    self.assertTrue(extra["recall_request"])
+    self.assertIn("上面真的沒寫才說不記得", prompt)
+    self.assertNotIn("沒有紀錄", prompt)
+    b.journal.clear()
+    b.memory["profile"].clear()
+    b.memory["notes"].clear()
+    b.send("我曾搭飛機幾次？")
+    prompt, extra = self.asked[-1]
+    self.assertNotIn("背景資料", prompt)
+    self.assertIn("不記得", prompt)
+    self.assertFalse(extra["recall_request"])
+
+  def test_notes_recent_conversation_and_history(self):
+    b = self.brain
+    b._remember("我剛吃了米糕", "好吃嗎？")
+    b.journal["2026-01-01"] = "元旦去踏青"
+    question = "我剛剛說我吃了什麼"
+    del b._ask
+    with mock.patch.object(b, "launch"):
+      b.send(question)
+      worker = b._chat
+      self.assertIsNone(worker._recall_request)
+      self.assertIn("米糕", worker._history[-2]["content"])
+      self.assertEqual(worker._prompt.split("\n", 1)[1], (
+          "【你記得的主人的事】\n\n主人問：「我剛剛說我吃了什麼」\n"
+          "（「我」是主人。答案在上面就直接說出來，上面或剛才的對話裡真的沒有才說不記得，不能猜。"
+          "用你平常的語氣說一兩句，全部用台灣繁體中文，最後加一個神情標記。）"
+      ))
+      b._on_reply(worker, "你剛吃了米糕。", "")
+      self.assertEqual(b.history[-2]["content"], question)
+      self.assertEqual(b.state["pending"][-1][1], question)
+
+  def test_notes_limits_and_dates(self):
+    b = self.brain
+    day = date(2026, 5, 1)
+    for i in range(8):
+      b.journal[(day - timedelta(days=i)).isoformat()] = f"[11:11] 爸爸照顧蘭花第{i}盆"
+    prompt, owner, request = b._recall("爸爸的蘭花在哪？", day)
+    self.assertTrue(owner)
+    self.assertIsNone(request)
+    self.assertEqual(prompt.count("照顧蘭花"), 4)
+    for i, label in enumerate(("今天", "昨天", "前天", "3 天前")):
+      self.assertIn(f"- {label}，爸爸照顧蘭花第{i}盆\n", prompt)
+    self.assertNotIn("[11:11]", prompt)
+    prompt, _, request = b._recall("爸爸上次修了什麼？", day)
+    self.assertEqual(prompt.count("照顧蘭花"), 6)
+    self.assertIsNotNone(request)
+    self.assertNotIn("第6盆", prompt)
+
+  def test_chat_hint_is_selective(self):
+    b = self.brain
+    b.memory["profile"][:] = ["生日是6月5日", "喜歡參加陶藝展"]
+    b.memory["habits"][:] = ["喜歡上陶藝課", "陶藝課習慣穿圍裙"]
+    b.journal["2026-01-01"] = "晚餐炒了四季豆"
+    for text in ("晚餐要吃什麼好呢", "你喜歡陶藝嗎", "幫我打開陶藝網站", "午安"):
+      b.send(text)
+      prompt, extra = self.asked[-1]
+      self.assertEqual(CHAT_NOTE in prompt, not wants_action(text))
+      self.assertNotIn("主人相關印象", prompt)
+      self.assertNotIn(diary.NOTE_TITLE, prompt)
+      self.assertFalse(extra.get("recall_request"))
+    b.send("今天去陶藝教室了")
+    prompt = self.asked[-1][0]
+    self.assertIn("主人相關印象", prompt)
+    self.assertIn(CHAT_NOTE, prompt)
+    self.assertNotIn("生日", prompt)
+    self.assertEqual(prompt.count("陶藝"), 3)
+
+  def test_cursor_timer_and_cover(self):
+    with mock.patch.object(QWebEngineView, "load"):
+      window = PetWindow(self.brain)
+    self.addCleanup(sip.delete, window)
+    self.addCleanup(window.tray.hide)
+    window.show()
+    handle = mock.Mock()
+    handle.isExposed.return_value = True
+    with mock.patch.object(window, "windowHandle", return_value=handle), mock.patch.object(window, "_js") as js, \
+         mock.patch("petapp.pet_window.QCursor.pos", return_value=QPoint(5, 8)) as pos:
+      window._track_cursor()
+      self.assertEqual(window._track_timer.interval(), 50)
+      js.reset_mock()
+      window._moving_until = 0
+      window._track_cursor()
+      self.assertGreater(window._track_timer.interval(), 50)
+      js.assert_not_called()
+      pos.return_value = QPoint(55, 88)
+      window._track_cursor()
+      self.assertEqual(window._track_timer.interval(), 50)
+      handle.isExposed.return_value = False
+      window._check_cover = 0
+      window._track_cursor()
+      js.assert_called_with("setBackground(true)")
+      self.assertGreaterEqual(window._track_timer.interval(), 200)
+      handle.isExposed.return_value = True
+      window._check_cover = 0
+      window._track_cursor()
+      js.assert_any_call("setBackground(false)")
+      window.hide()
+      self.assertFalse(window._track_timer.isActive())
+      window.show()
+      self.assertTrue(window._track_timer.isActive())
+    window.close()
+
+  def test_diary_waits_for_current_batch(self):
+    brain = self.brain
+    brain._remember("我有一把小提琴", "好")
+    brain._last_turn = 0
+    with mock.patch.object(brain, "write_diary") as write, mock.patch("petapp.brain.time.monotonic", return_value=300):
+      brain._diary_worker = object()
+      brain._check_diary()
+      write.assert_not_called()
+      brain._diary_worker = None
+      brain._check_diary()
+      write.assert_called_once_with()
+
   def test_memory_connects_turns_and_forgets(self):
     brain = self.brain
     brain.config["history_turns"] = 1
@@ -1396,6 +1805,78 @@ class BrainTest(unittest.TestCase):
     brain.clear_history()
     brain.send("之前的作品呢？")
     self.assertNotIn("Blender", self.asked[-1][0])
+
+  def test_recent_correction_precedes_saved_memory(self):
+    brain = self.brain
+    brain.memory["profile"].append("我住在海港鎮")
+    brain.journal["2026-01-01"] = "主人說「我住在海港鎮」"
+    brain._remember("我現在住在松葉村嗎？", "應該住在沙丘鎮")
+    brain.send("我住在哪裡？")
+    self.assertIn("海港鎮", self.asked[-1][0])
+    brain._remember("我現在搬到松葉村了", "好")
+    brain.send("我住在哪裡？")
+    prompt = self.asked[-1][0]
+    self.assertEqual(prompt.count("海港鎮"), 1)
+    self.assertIn("海港鎮」（之前）", prompt)
+    self.assertLess(prompt.index("海港鎮"), prompt.index("松葉村"))
+    self.assertNotIn("沙丘鎮", prompt)
+    self.assertIn("松葉村", brain.history[-2]["content"])
+    self.assertEqual(brain.memory["profile"], ["我住在海港鎮"])
+
+  def test_config_failure_does_not_drop_memory(self):
+    b = self.brain
+    notices = []
+    b.failed.connect(notices.append)
+    b._remember("測試中", "好")
+    with mock.patch.object(b.config, "save", side_effect=OSError("busy")):
+      b._save_now()
+    self.assertIn("設定", notices[0])
+    self.assertEqual(StateStore(b.states.path).get(b.folder)["pending"][0][1], "測試中")
+
+  def test_clear_while_reply_streaming(self):
+    from petapp.panel import ChatPage
+    b = self.brain
+    page = ChatPage(b)
+    try:
+      b._remember("上一句", "好")
+      b._save_now()
+      b._chat = worker = mock.Mock()
+      b.partial.emit("說到一半")
+      page._clear()
+      worker.cancel.assert_called_once()
+      b._on_reply(worker, "不應該出現", "")
+      self.assertFalse(b.history or b.is_thinking or b.unwritten)
+      self.assertFalse(b.states.recovery_data()[b.folder]["pending"])
+      self.assertEqual(page.rows.count(), 2)
+    finally:
+      sip.delete(page)
+
+  def test_pause_diary_ignores_late_results_even_after_reenabling(self):
+    b = self.brain
+    b._remember("我想學水彩", "好呀")
+    with mock.patch.object(b, "launch") as launch:
+      b.write_diary()
+      worker = b._diary_worker
+      b.set_diary_enabled(False)
+      b.set_diary_enabled(True)
+      worker.written.emit("不應寫入", {}, [])
+      worker.finished.emit()
+      b.set_diary_enabled(False)
+      b.write_diary()
+      launch.assert_called_once()
+    self.assertEqual(b.unwritten, 1)
+    self.assertFalse(b.journal)
+
+  def test_forget_removes_snapshot_for_one_character(self):
+    b = self.brain
+    b._remember("待整理", "好")
+    b.states.get("other")["memory"]["profile"].append("另一角色")
+    b.edit_diary("2026-12-01", "測試")
+    b._save_now()
+    b.forget_all()
+    backup = b.states.recovery_data()
+    self.assertEqual(backup["other"]["memory"]["profile"], ["另一角色"])
+    self.assertFalse(backup[b.folder]["journal"] or backup[b.folder]["pending"])
 
   def test_diary_updates_are_isolated_and_clearable(self):
     brain = self.brain
