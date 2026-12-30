@@ -140,7 +140,7 @@ DEFAULTS = {
         "role": "zh-CN-XiaoyiNeural",
         "volume": 100,
     },
-    "tts_services": [],  # 雲端配音服務：{"id", "name", "kind", "base_url", "model", "api_key"}
+    "tts_services": [],  # 雲端配音服務：{"id", "name", "kind", "base_url", "model", "api_key"}，GPT-SoVITS 另有 "folder"
     # 匯入的音色：{"id", "name", "service", "voice"}。用錄音做的，voice 是錄音檔名，另有 "text" 和 "lang"
     "voices": [],
     "appearance": {

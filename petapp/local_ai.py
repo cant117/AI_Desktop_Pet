@@ -298,7 +298,7 @@ class _JobLimits(ctypes.Structure):
   ]
 
 
-def _tie_to_this_process(process) -> object:
+def tie_to_this_process(process) -> object:
   """桌寵不管怎麼結束（包含當機），模型都會跟著關閉，不會留在背景吃記憶體。"""
   kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
   kernel32.CreateJobObjectW.restype = wintypes.HANDLE
@@ -311,6 +311,10 @@ def _tie_to_this_process(process) -> object:
   kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
   kernel32.AssignProcessToJobObject(job, int(process._handle))
   return job  # 代號要一直留著，關閉的那一刻模型就會結束
+
+
+def close_job(job) -> None:
+  ctypes.WinDLL("kernel32").CloseHandle(wintypes.HANDLE(job))
 
 
 def _environment() -> dict:
@@ -415,7 +419,7 @@ class Server:
       )
     except OSError as e:
       raise LLMError(f"{self.name}無法執行，可能被防毒軟體擋住了") from e
-    self._job = _tie_to_this_process(self._process)
+    self._job = tie_to_this_process(self._process)
     self._model = model
 
   def _ready(self, model: str) -> bool:
@@ -452,7 +456,7 @@ class Server:
       process.kill()
       process.wait(5)
     if self._job:
-      ctypes.WinDLL("kernel32").CloseHandle(wintypes.HANDLE(self._job))
+      close_job(self._job)
       self._job = None
 
   def stop(self) -> None:

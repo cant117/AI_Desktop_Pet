@@ -13,10 +13,8 @@ from PyQt6.QtCore import QThread, pyqtSignal
 import pygame
 import speech_recognition as sr
 
-from .config import LOCAL_VOICE
-from .local_voice import engine
 from .text import SentenceSplitter, delivery, speakable
-from .tts import SAMPLED, TTSError, download_sample, parallel_limit, synthesize
+from .tts import SAMPLED, TTSError, download_sample, parallel_limit, synthesize, warm
 
 MAX_SPOKEN = 220  # 太長的回覆念出來會很久，只念前面
 TOO_LONG = "後面有點長，我整理在聊天頁裡了。"
@@ -151,8 +149,7 @@ class SpeechPlayer(QThread):
     line = Line(lambda text: self._make(text, voice, fallback), workers)
     if custom and custom["service"]["kind"] in SAMPLED:
       line.notify = fallback
-      if custom["service"]["kind"] == LOCAL_VOICE:
-        engine.warm(custom["sample"]["path"])
+      warm(custom["service"], custom["sample"])
     return self._start(line, voice["volume"])
 
   def say(self, text: str, voice: dict, fallback: bool = True) -> None:
@@ -184,6 +181,11 @@ class SpeechPlayer(QThread):
       line, self._line = self._line, None
     if line:
       line.cancel()
+
+  def forget(self) -> None:
+    """音色的設定改了，先前做好的聲音不能再用。"""
+    with self._lock:
+      self._cache.clear()
 
   def close(self) -> None:
     self._closing = True

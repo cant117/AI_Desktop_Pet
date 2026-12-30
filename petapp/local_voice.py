@@ -95,6 +95,13 @@ def language(text: str) -> str:
   return "zh" if re.search(r"[\u3400-\u9fff]", text) or not re.search(r"[A-Za-z]{2}", text) else "en"
 
 
+def readable(text: str) -> str:
+  """模型會把「著涼」念成「助涼」，寫成「着」就念對。著名、顯著這類本來就念ㄓㄨˋ的不換。"""
+  if language(text) != "zh":
+    return text
+  return re.sub(r"(?<![顯名巨專原編論土昭卓拙譯遺])著(?![名作稱述者])", "着", text)
+
+
 def _broken(samples, rate: int, text: str) -> bool:
   """幾乎沒有聲音，或長得不合理（模型偶爾會停不下來）。"""
   silent = sum(abs(s) > 600 for s in samples) < rate * 0.08
@@ -148,7 +155,7 @@ class Engine:
 
   def _speak(self, text: str, seed: int) -> tuple:
     body = {
-        "input": text, "lang": language(text), "speaker_ref_b64": self._sample[1],
+        "input": readable(text), "lang": language(text), "speaker_ref_b64": self._sample[1],
         "seed": seed, "response_format": "pcm16",
     }
     for last in (False, True):
