@@ -9,7 +9,7 @@ import unittest
 
 from petapp import companion, diary
 from petapp.memory import (
-    check_changes, diary_prompt, format_memory, memory_prompt, merge_memory, note_facts, select_memory, update_stats,
+    CURIOUS, CURIOUS_AGAIN_DAYS, check_changes, curious_topic, diary_prompt, format_memory, memory_prompt, merge_memory, note_facts, select_memory, update_stats,
 )
 from petapp.state import StateStore
 
@@ -30,6 +30,47 @@ def recalled(*args, **kwargs):
 
 
 class MemoryTests(unittest.TestCase):
+  def test_pets_and_friends_are_kept_by_name(self):
+    """小模型常漏掉寵物和朋友的名字，主人的原話要直接記下。"""
+    turns = [turn("還好家裡的貓咪麻糬會陪我"), turn("阿哲是我高中同學"), turn("我家的狗很可愛"), turn("他是我朋友")]
+    add = {"profile": [], "habits": [], "games": ["週末想跟阿哲一起玩星露谷"], "notes": []}
+    _, add, _ = check_changes(turns, DAY, "日記", add, [])
+    self.assertIn("主人的貓咪叫麻糬", add["profile"])
+    self.assertIn("阿哲是主人的高中同學", add["profile"])  # 別的句子提到阿哲，不代表已經記了他是誰
+    self.assertEqual(len(add["profile"]), 2)  # 「狗很可愛」沒有名字、「他」不知道是誰，都不記
+    _, again, _ = check_changes(turns[:1], DAY, "日記", {"profile": ["主人的貓咪叫麻糬"]}, [])
+    self.assertEqual(again["profile"], ["主人的貓咪叫麻糬"])
+
+  def test_long_memories_keep_the_parts_owner_said(self):
+    turns = [turn("下週三要去面試，好緊張"), turn("是一家做遊戲的公司，應徵 3D 美術")]
+    add = {"notes": ["下週三要去面試，應徵 3D 美術，主人不願跟父母說"], "profile": ["是主人的學校", "玩了三場"]}
+    _, add, _ = check_changes(turns, DAY, "日記", add, [])
+    notes = " ".join(add["notes"])
+    self.assertIn("應徵 3D 美術", notes)
+    self.assertNotIn("父母", notes)  # 主人沒說過的那段丟掉，其他留下
+    self.assertIn("緊張", notes)  # 模型漏了心情，用原話補上
+    self.assertFalse(any(n.startswith("我") for n in add["notes"]))
+    self.assertEqual(add["profile"], [])  # 沒有主詞或沒有意義的碎片
+
+  def test_doing_things_with_friends_is_still_the_owner(self):
+    self.assertTrue(diary.is_grounded("主人玩特戰英豪", "剛剛跟朋友打了三場特戰英豪"))
+    self.assertTrue(diary.is_grounded("主人是資工系大三的學生", "我讀資工系大三，這學期有五科要交報告"))
+    self.assertFalse(diary.is_grounded("主人喜歡貓", "我朋友喜歡貓"))
+    self.assertFalse(diary.is_grounded("主人喜歡貓", "他很喜歡貓"))
+
+  def test_curious_topics(self):
+    empty = {"profile": [], "habits": [], "games": [], "notes": []}
+    self.assertEqual(curious_topic(empty, {}, DAY), CURIOUS[0][2])
+    known = dict(empty, profile=["主人是資工系大三的學生"])
+    self.assertEqual(curious_topic(known, {}, DAY), CURIOUS[1][2])
+    asked = {CURIOUS[1][2]: DAY.isoformat()}
+    self.assertEqual(curious_topic(known, asked, DAY), CURIOUS[2][2])  # 剛問過的先不問
+    later = DAY + timedelta(days=CURIOUS_AGAIN_DAYS)
+    self.assertEqual(curious_topic(known, asked, later), CURIOUS[1][2])
+    full = {"profile": ["主人在公司上班", "主人的貓叫麻糬"], "habits": ["喜歡拉麵", "不吃香菜"],
+            "games": ["特戰英豪", "星露谷"], "notes": []}
+    self.assertEqual(curious_topic(full, {}, DAY), "")
+
   def test_diary_batches(self):
     old = "[08:00] 主人說「" + "青" * 75 + "」"
     book = {"2023-01-01": old, "2025-01-01": "[19:00] 主人說「剪紙」\n剪紙"}
@@ -309,10 +350,11 @@ class MemoryTests(unittest.TestCase):
     _, add, remove = check_changes(turns, DAY, "聊天", {}, [])
     changed = merge_memory({"habits": ["喜歡香菜"]}, add, remove)
     self.assertEqual(changed["habits"], ["不喜歡香菜"])
-    self.assertIn("有點緊張", changed["notes"])
+    # 心情連同原因記成一條，以後才看得懂是為了什麼緊張
+    self.assertEqual(changed["notes"], ["主人明天（12月30日）要面試，有點緊張"])
     cares = {}
     companion.track(cares, changed["notes"], DAY)
-    self.assertEqual(companion.due_cares(cares, DAY), [("我明天（12月30日）要面試", "before")])
+    self.assertEqual(companion.due_cares(cares, DAY), [("主人明天（12月30日）要面試，有點緊張", "before")])
 
   def test_correct_without_model_help(self):
     original = {"habits": ["喜歡香菜", "喜歡香菜水餃", "朋友喜歡香菜"]}

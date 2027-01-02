@@ -4,6 +4,7 @@
 """
 
 from datetime import date, datetime
+import html
 import io
 import json
 import os
@@ -11,10 +12,11 @@ import re
 import time
 
 from PyQt6.QtCore import QEvent, QFile, QObject, QSize, Qt, QTime, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QDesktopServices, QKeySequence, QPixmap
+from PyQt6.QtGui import QDesktopServices, QGuiApplication, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -47,12 +49,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_NAME, VERSION, companion, local_ai, local_voice, recording, sovits, stories, tts
+from . import APP_NAME, VERSION, backup, companion, hearing, local_ai, local_voice, recording, sovits, stories, tts, updates, voicevox
 from .ambience import SOUNDS
 from .brain import Brain
 from .config import (
     ASSET_DIR,
     CUSTOM_VOICE,
+    JA_VOICES,
     LOCAL_VOICE,
     MODEL_DIR,
     PLAIN_TUNING,
@@ -60,7 +63,6 @@ from .config import (
     TUNING,
     decrypt_key,
     encrypt_key,
-    new_id,
     new_profile,
     write_json,
 )
@@ -101,6 +103,54 @@ PREVIEW_LINE = "你好，今天也要好好休息喔。"
 
 
 # ----------------- 小工具 -----------------
+def keep_on_screen(window: QWidget) -> None:
+  """視窗比螢幕大或跑到螢幕外時，縮小並搬回來。
+  小筆電開 125%～150% 縮放時，可用的高度常常不到 700，控制面板的下緣會被切掉。"""
+  if not window.isVisible() or window.isMaximized() or window.isFullScreen():
+    return
+  frame = window.frameGeometry()
+  screen = QGuiApplication.screenAt(frame.center()) or window.screen() or QGuiApplication.primaryScreen()
+  area = screen.availableGeometry()
+  if area.contains(frame):
+    return
+  border = frame.size() - window.size()  # 標題列和邊框
+  width = max(window.minimumWidth(), min(window.width(), area.width() - border.width()))
+  height = max(window.minimumHeight(), min(window.height(), area.height() - border.height()))
+  window.resize(width, height)
+  x = min(max(frame.x(), area.left()), area.right() + 1 - width - border.width())
+  y = min(max(frame.y(), area.top()), area.bottom() + 1 - height - border.height())
+  window.move(max(x, area.left()), max(y, area.top()))
+
+
+class FitToScreen(QObject):
+  """一般視窗和對話框打開時檢查一次，太大就縮小放進螢幕裡。桌寵自己管位置，不在這裡處理。"""
+
+  def eventFilter(self, watched, event):
+    if (
+        event.type() == QEvent.Type.Show
+        and isinstance(watched, QWidget)
+        and watched.isWindow()
+        and watched.windowType() in (Qt.WindowType.Window, Qt.WindowType.Dialog)
+    ):
+      QTimer.singleShot(0, lambda: self._fit(watched))
+    return False
+
+  @staticmethod
+  def _fit(window):
+    try:
+      keep_on_screen(window)
+    except RuntimeError:  # 視窗已經關掉刪除了
+      pass
+
+
+HOTKEY_LABELS = (("hotkey", "叫出輸入框"), ("mic_hotkey", "開關麥克風"))
+# 預設的組合被占用時依序試這些。F7～F10 配 Ctrl+Alt 很少有程式在用
+HOTKEY_SPARES = {
+    "hotkey": ("Ctrl+Alt+F9", "Ctrl+Shift+F9", "Ctrl+Alt+F7"),
+    "mic_hotkey": ("Ctrl+Alt+F10", "Ctrl+Shift+F10", "Ctrl+Alt+F8"),
+}
+
+
 class WheelGuard(QObject):
   """捲動頁面時，避免滑鼠剛好經過的滑桿或選單被改掉。"""
 
@@ -129,6 +179,10 @@ def app_logo(size):
   ))
   image.setScaledContents(True)
   return image
+
+
+def open_download_page() -> None:
+  QDesktopServices.openUrl(QUrl(updates.PAGE))
 
 
 def divider():
@@ -329,6 +383,7 @@ class ChatPage(Page):
     row.setContentsMargins(6, 5, 10, 5)
     self.input = ChatInput()
     self.input.submitted.connect(self._send)
+    self.input.textChanged.connect(lambda: self.input.toPlainText() and self.brain.prepare_voice())
     send = QPushButton(panel_icon("send", "white"), " 送出", objectName="primary")
     send.clicked.connect(self._send)
     row.addWidget(self.input, 1)
@@ -1299,22 +1354,21 @@ class LookPage(Page):
     self.body.addLayout(button_row(reset))
 
     self.body.addWidget(section("快捷鍵"))
-    hotkey = self.config["hotkey"]
+    self.body.addWidget(hint("在任何程式裡都能用，包括全螢幕的遊戲（少數遊戲會擋住快捷鍵）。"))
     self._apply_hotkey = apply_hotkey
-    self.body.addWidget(
-        self.checkbox(
-            "在任何程式中按快捷鍵叫出輸入框",
-            hotkey["enabled"],
-            self.bind("hotkey", "enabled", self.update_hotkey),
-        )
-    )
+    self._keys, self._hotkey_status = {}, {}
     form = self.form()
-    self.keys = QKeySequenceEdit(QKeySequence(hotkey["keys"]))
-    self.keys.setMaximumSequenceLength(1)
-    self.keys.editingFinished.connect(self._set_keys)
-    form.addRow("按鍵", self.keys)
-    self.hotkey_status = QLabel()
-    form.addRow("", self.hotkey_status)
+    for name, label in HOTKEY_LABELS:
+      hotkey = self.config[name]
+      enabled = QCheckBox(label, checked=hotkey["enabled"])
+      enabled.toggled.connect(self.bind(name, "enabled", lambda name=name: self.update_hotkey(name)))
+      keys = QKeySequenceEdit(QKeySequence(hotkey["keys"]))
+      keys.setMaximumSequenceLength(1)
+      keys.editingFinished.connect(lambda name=name: self._set_keys(name))
+      form.addRow(enabled, keys)
+      self._keys[name] = keys
+      self._hotkey_status[name] = QLabel(wordWrap=True, visible=False)
+      form.addRow(self._hotkey_status[name])
 
     self.body.addWidget(section("啟動"))
     self.autostart = QCheckBox("開機時自動啟動桌寵")
@@ -1322,20 +1376,72 @@ class LookPage(Page):
     self.body.addWidget(self.autostart)
     self.autostart_status = QLabel()
     self.body.addWidget(self.autostart_status)
+
+    self.body.addWidget(section("新版本"))
+    self.body.addWidget(self.checkbox("有新版本時提醒我", self.config["updates"]["enabled"], self.bind("updates", "enabled")))
+    self.body.addWidget(hint("打開程式時會到 GitHub 查一次版本號，不會傳送你的資料，也不會自動下載或安裝。"))
+    self.check = QPushButton("現在檢查")
+    self.check.clicked.connect(self._check_update)
+    self.download = QPushButton("打開下載頁", objectName="primary")
+    self.download.clicked.connect(open_download_page)
+    self.body.addLayout(button_row(self.check, self.download))
+    self.update_status = QLabel()
+    self.body.addWidget(self.update_status)
+    brain.update_found.connect(self._on_update)
+    self._on_update(brain.new_version)
+    set_status(self.update_status, "", "good")
     self.body.addStretch()
 
   def refresh(self):
     self.autostart.setChecked(autostart_enabled())
 
-  def _set_keys(self):
-    self.config["hotkey"]["keys"] = self.keys.keySequence().toString()
-    self.brain.save_soon()
-    self.update_hotkey()
+  def _check_update(self):
+    self.check.setEnabled(False)
+    set_status(self.update_status, "正在檢查...", "busy")
+    worker = self.brain.find_update()
+    worker.failed.connect(lambda text: set_status(self.update_status, text, "bad"))
+    worker.finished.connect(lambda: self.check.setEnabled(True))
 
-  def update_hotkey(self):
-    ok = self._apply_hotkey()
-    text = "" if ok else "這個組合不能用，請換一個（要包含 Ctrl、Alt 或 Win，且沒被其他程式占用）"
-    set_status(self.hotkey_status, text, "bad")
+  def _on_update(self, version):
+    self.download.setVisible(bool(version))
+    text = f"有新版本 v{version}，你現在用的是 v{VERSION}。" if version else f"v{VERSION} 已經是最新版。"
+    set_status(self.update_status, text, "good")
+
+  def _set_keys(self, name: str):
+    self.config[name]["keys"] = self._keys[name].keySequence().toString()
+    self.brain.save_soon()
+    self.update_hotkeys()  # 換掉的組合可能讓另一個快捷鍵能用了
+
+  def update_hotkey(self, name: str):
+    ok = self._apply_hotkey(name)
+    label = self._hotkey_status[name]
+    label.setVisible(not ok)
+    set_status(label, "" if ok else "這個組合不能用，請換一個（要包含 Ctrl、Alt 或 Win，且沒被其他程式或另一個快捷鍵占用）", "bad")
+
+  def update_hotkeys(self):
+    for name in self._keys:
+      self.update_hotkey(name)
+
+  def fix_hotkeys(self) -> list:
+    """啟動時快捷鍵被別的程式占走，就換成一組沒人用的，回傳要告訴主人的話。"""
+    moved = []
+    for name, label in HOTKEY_LABELS:
+      hotkey = self.config[name]
+      if not hotkey["enabled"] or self._apply_hotkey(name):
+        continue
+      old = hotkey["keys"]
+      for spare in HOTKEY_SPARES[name]:
+        hotkey["keys"] = spare
+        if self._apply_hotkey(name):
+          self._keys[name].setKeySequence(QKeySequence(spare))
+          moved.append(f"「{label}」的 {old} 被別的程式占用了，我改成 {spare}")
+          break
+      else:
+        hotkey["keys"] = old  # 備用的也都不能用，保留原本的，讓主人自己換
+        self._apply_hotkey(name)
+    if moved:
+      self.brain.save_soon()
+    return moved
 
   def _set_autostart(self, enabled):
     try:
@@ -1641,6 +1747,218 @@ class CharacterPage(Page):
 
 
 # ----------------- 語音 -----------------
+class HearingCard(QWidget):
+  """語音輸入在哪裡辨識。下載由 Brain 進行，關掉面板也會繼續。"""
+
+  def __init__(self, brain: Brain):
+    super().__init__()
+    self.brain = brain
+    layout = QVBoxLayout(self)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(8)
+    layout.addWidget(section("語音輸入"))
+    self.note = hint("")
+    self.note.setOpenExternalLinks(True)
+    layout.addWidget(self.note)
+    self.places = QComboBox()
+    self.places.addItem("Google 語音辨識（要連網）", "google")
+    self.places.addItem("在這台電腦辨識（聲音不外傳）", "local")
+    self.places.activated.connect(self._choose)
+    self.main = QPushButton(objectName="primary")
+    self.main.clicked.connect(self._on_main)
+    self.remove = QPushButton("刪除檔案")
+    self.remove.clicked.connect(self._remove)
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    row.addWidget(self.places, 1)
+    row.addWidget(self.main)
+    row.addWidget(self.remove)
+    layout.addLayout(row)
+    self.stays = QCheckBox("按一次麥克風就一直聽，再按一次才關")
+    self.stays.setToolTip("講完一句停頓一下就會送出。10 分鐘沒說話會自動關掉，也可以說「關掉麥克風」")
+    self.stays.setChecked(brain.config["mic_stays_on"])
+    self.stays.toggled.connect(brain.keep_mic_on)
+    layout.addWidget(self.stays)
+    short = QCheckBox("用說的時候，他會回得短一點", checked=brain.config["short_spoken"])
+    short.setToolTip("回一兩句就好，一來一往比較像在講話。打字聊天不受影響")
+    short.toggled.connect(brain.set_short_spoken)
+    layout.addWidget(short)
+    self.bar = QProgressBar(textVisible=False)
+    self.bar.setRange(0, 1000)
+    layout.addWidget(self.bar)
+    self.status = QLabel()
+    self.status.setWordWrap(True)
+    layout.addWidget(self.status)
+    brain.hearing_changed.connect(self.refresh)
+    self._show("", "good")
+
+  def refresh(self):
+    ready, downloading = hearing.installed(), self.brain.hearing_download is not None
+    local = self.brain.config["listening"] == "local"
+    self.places.setCurrentIndex(self.places.findData("local" if local else "google"))
+    self.places.setVisible(ready or local)
+    self.main.setVisible(downloading or not ready)
+    self.main.setText("取消下載" if downloading else f"下載本機語音輸入（{hearing.ARCHIVE.size / 1e6:.0f} MB）")
+    self.remove.setVisible(ready and not downloading)
+    self.stays.setVisible(ready and local)
+    self.bar.setVisible(downloading)
+    if ready and local:
+      text = "按桌寵的麥克風按鈕，直接說話就會送出。聲音只在這台電腦裡辨識，不會傳出去。用耳機的話，他說話時也能直接插話。"
+    elif ready:
+      text = "按桌寵的麥克風按鈕，說一句話就會送出，錄音會傳給 Google。改在這台電腦辨識，就能按一次一直聊。"
+    else:
+      text = (
+          "按桌寵的麥克風按鈕，說一句話就會送出。"
+          + ("本機語音輸入的檔案不見了，要重新下載才能用。" if local else "現在會把這句話的錄音傳給 Google。下載後可以改在這台電腦上辨識，按一次就能一直聊，沒有網路也能用。")
+          + "裝好約佔 240 MB。模型是阿里巴巴 FunASR 的 SenseVoiceSmall，下載代表你同意"
+          f"<a href='{hearing.LICENSE_URL}'>它的使用條款</a>。"
+      )
+    self.note.setText(text)
+    self.status.setVisible(bool(self.status.text()))
+
+  def _show(self, text: str, state: str):
+    set_status(self.status, text, state)
+    self.refresh()
+
+  def _choose(self):
+    self.brain.use_local_hearing(self.places.currentData() == "local")
+    self._show("", "good")
+
+  def _on_main(self):
+    download = self.brain.hearing_download
+    if download:
+      download.cancel()
+      self._show("正在停止...", "busy")
+      return
+    self.bar.setValue(0)
+    download = self.brain.install_hearing()
+    download.progress.connect(self._on_progress)
+    download.failed.connect(lambda text: self._show(text, "bad"))
+    download.cancelled.connect(lambda: self._show("已暫停，再按一次下載會從這裡繼續。", "busy"))
+    download.succeeded.connect(lambda: self._show("裝好了，之後說的話只在這台電腦裡辨識。", "good"))
+    self._show("正在連線...可以關掉這個視窗，會繼續在背景下載。", "busy")
+
+  def _on_progress(self, done, total):
+    self.bar.setValue(int(done * 1000 / total))
+    text = f"已下載 {done / 1e6:.0f}／{total / 1e6:.0f} MB" if done < total else "正在檢查和解壓縮，大約半分鐘..."
+    set_status(self.status, text, "busy")
+
+  def _remove(self):
+    answer = QMessageBox.question(
+        self, "刪除本機語音輸入", "要刪除下載的檔案嗎？會空出約 240 MB，語音輸入會改回 Google，錄音會傳給它。"
+    )
+    if answer == QMessageBox.StandardButton.Yes:
+      try:
+        self.brain.remove_hearing()
+        self._show("已刪除，語音輸入改回 Google。", "good")
+      except OSError:
+        self._show("刪除失敗，檔案可能正在使用中，請稍後再試。", "bad")
+
+
+class VoicevoxCard(QWidget):
+  """選了 VOICEVOX 的角色時顯示：有沒有裝好、一鍵下載、選資料夾、刪除，和規定的標示。"""
+
+  def __init__(self, brain: Brain):
+    super().__init__()
+    self.brain = brain
+    self._style = None
+    layout = QVBoxLayout(self)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(8)
+    self.note = QLabel(wordWrap=True, openExternalLinks=True)
+    self.note.setTextFormat(Qt.TextFormat.RichText)
+    layout.addWidget(self.note)
+    self.main = QPushButton(objectName="primary")
+    self.main.clicked.connect(self._on_main)
+    self.choose = QPushButton("選擇 VOICEVOX 的資料夾...")
+    self.choose.setToolTip("已經自己裝過 VOICEVOX，但放在別的地方")
+    self.choose.clicked.connect(self._choose)
+    self.remove = QPushButton("刪除 VOICEVOX")
+    self.remove.clicked.connect(self._remove)
+    layout.addLayout(button_row(self.main, self.choose, self.remove))
+    self.bar = QProgressBar(textVisible=False)
+    self.bar.setRange(0, 1000)
+    layout.addWidget(self.bar)
+    self.status = QLabel(wordWrap=True)
+    layout.addWidget(self.status)
+    set_status(self.status, "", "good")
+
+  def show_for(self, style):
+    self._style = style
+    self.refresh()
+
+  def refresh(self):
+    downloading = self.brain.voicevox_download is not None
+    chosen = self.brain.config["voicevox_folder"]
+    folder = "" if downloading else voicevox.runner.folder(chosen)
+    own = voicevox.installed() and not downloading
+    self.main.setVisible(downloading or not folder)
+    size = voicevox.download_size() / 1e9
+    self.main.setText("取消下載" if downloading else f"下載並安裝 VOICEVOX（{size:.1f} GB）")
+    self.choose.setVisible(not downloading and not own)
+    self.remove.setVisible(own)
+    self.bar.setVisible(downloading)
+    if folder:
+      place = f"VOICEVOX 已經可以用了，會自動啟動，不用自己打開。<br>位置：{html.escape(folder)}"
+    elif downloading:
+      place = "正在下載 VOICEVOX，可以關掉這個視窗，會在背景繼續。"
+    else:
+      place = (
+          "這個聲音要用 VOICEVOX（免費的日文配音軟體）在這台電腦上配音。"
+          "按下面的按鈕會從 VOICEVOX 官方下載，只留下這 5 個角色需要的檔案，裝好約佔 400 MB。念的時候約用 300～400 MB 記憶體，沒在用 5 分鐘會自動關掉。"
+          f"下載代表你同意 <a href='{voicevox.TERMS_PAGE}'>VOICEVOX 的使用規約</a>。"
+      )
+    place += "<br>它只會說日文，每句會先請聊天用的 AI 翻成日文，所以會多等一下。"
+    credit = f"<br>角色由聲優錄音授權，官方規定要標示：<b>{html.escape(voicevox.credit(self._style))}</b>" if self._style is not None else ""
+    self.note.setText(place + credit)
+    self.status.setVisible(bool(self.status.text()))
+
+  def _show(self, text: str, state: str):
+    set_status(self.status, text, state)
+    self.refresh()
+
+  def _on_main(self):
+    download = self.brain.voicevox_download
+    if download:
+      download.cancel()
+      self._show("正在停止...", "busy")
+      return
+    self.bar.setValue(0)
+    download = self.brain.install_voicevox()
+    download.progress.connect(self._on_progress)
+    download.failed.connect(lambda text: self._show(text, "bad"))
+    download.cancelled.connect(lambda: self._show("已暫停，再按一次下載會從這裡繼續。", "busy"))
+    download.succeeded.connect(lambda: self._show("裝好了，按上面的「試聽」聽聽看。", "good"))
+    download.finished.connect(self.refresh)
+    self._show("正在連線...", "busy")
+
+  def _on_progress(self, done, total):
+    self.bar.setValue(int(done * 1000 / total))
+    text = f"已下載 {done / 1e6:.0f}／{total / 1e6:.0f} MB" if done < total else "正在檢查和解壓縮，大約一兩分鐘..."
+    set_status(self.status, text, "busy")
+    self.status.setVisible(True)
+
+  def _choose(self):
+    start = self.brain.config["voicevox_folder"] or os.path.expanduser("~")
+    folder = QFileDialog.getExistingDirectory(self, "選擇 VOICEVOX 的資料夾", start)
+    if not folder:
+      return
+    found = voicevox.resolve(folder)
+    if not found:
+      self._show("這個資料夾裡沒有 VOICEVOX（找不到 vv-engine\\run.exe）", "bad")
+      return
+    self.brain.config["voicevox_folder"] = found
+    voicevox.runner.stop()  # 下一句改用新的位置
+    self.brain.save_soon()
+    self._show("", "good")
+
+  def _remove(self):
+    answer = QMessageBox.question(self, "刪除 VOICEVOX", "要刪除下載的 VOICEVOX 嗎？會空出約 400 MB，選了它的角色會暫時不出聲。")
+    if answer == QMessageBox.StandardButton.Yes:
+      self.brain.remove_voicevox()
+      self._show("已刪除。", "good")
+
+
 class VoicePage(Page):
   title = "語音"
 
@@ -1663,6 +1981,24 @@ class VoicePage(Page):
     self.roles = QComboBox()
     self.roles.activated.connect(self._choose)
     form.addRow("聲音", self.roles)
+    self.language = QComboBox()
+    self.language.addItem("中文", "zh")
+    self.language.addItem("日文（畫面還是中文）", "ja")
+    self.language.activated.connect(self._set_language)
+    form.addRow("說的語言", self.language)
+    self.ja_roles = QComboBox()
+    for role, label in JA_VOICES.items():
+      self.ja_roles.addItem(label, role)
+    self.ja_roles.activated.connect(lambda: self._set_voice_field("ja_role", self.ja_roles.currentData()))
+    self.ja_label = QLabel("日文聲音")
+    form.addRow(self.ja_label, self.ja_roles)
+    self.voicevox_box = VoicevoxCard(brain)
+    self.body.addWidget(self.voicevox_box)
+    self.ja_note = hint(
+        "選日文時，每句話會先請聊天用的 AI 翻成日文再念，會多等一下，也會多用一些 AI 服務的額度。"
+        "用微軟語音時改用「日文聲音」選的聲音，音調、語速和少女感只調中文聲音。匯入的音色要本身會說日文才念得好。"
+    )
+    self.body.addWidget(self.ja_note)
     self.bars = {}
     for key, label, low, high, suffix in (
         ("pitch", "音調", -50, 50, " Hz"),
@@ -1690,6 +2026,8 @@ class VoicePage(Page):
     self.status.setWordWrap(True)
     self.status.setTextFormat(Qt.TextFormat.PlainText)
     self.body.addWidget(self.status)
+
+    self.body.addWidget(HearingCard(brain))
 
     self.body.addWidget(section("我匯入的音色"))
     self.voices = QListWidget(objectName="list")
@@ -1755,7 +2093,7 @@ class VoicePage(Page):
 
     self.body.addWidget(
         hint(
-            "朗讀的文字會傳給你選的配音服務，付費服務依字數計費。本機配音和同一台電腦的 GPT-SoVITS 不會。語音輸入使用 Google 語音辨識。"
+            "朗讀的文字會傳給你選的配音服務，付費服務依字數計費。本機配音和同一台電腦的 GPT-SoVITS 不會。"
             "請只使用你有權使用的聲音，不要複製沒有同意的真人聲音。"
         )
     )
@@ -1777,6 +2115,8 @@ class VoicePage(Page):
     self.roles.clear()
     for role, label in VOICES.items():
       self.roles.addItem(label, role)
+    for style, (label, _, _) in voicevox.CHARACTERS.items():
+      self.roles.addItem(f"{label}・VOICEVOX 日文", voicevox.role(style))
     for item in self.config["voices"]:
       self.roles.addItem(self._voice_label(item), CUSTOM_VOICE + item["id"])
     selected = voice["selected"]
@@ -1786,6 +2126,17 @@ class VoicePage(Page):
       if self.roles.findData(selected) < 0:
         self.roles.addItem(selected, selected)
     self.roles.setCurrentIndex(self.roles.findData(selected))
+    style = voicevox.style_of(voice["selected"])
+    self.voicevox_box.setVisible(style is not None)
+    if style is not None:
+      self.voicevox_box.show_for(style)
+    self.language.setEnabled(style is None)  # VOICEVOX 只會說日文
+    japanese = voice.get("language") == "ja" or style is not None
+    self.language.setCurrentIndex(self.language.findData("ja" if japanese else "zh"))
+    self.ja_roles.setCurrentIndex(max(0, self.ja_roles.findData(voice.get("ja_role"))))
+    for widget in (self.ja_label, self.ja_roles):
+      widget.setVisible(japanese and "custom" not in voice)
+    self.ja_note.setVisible(japanese and style is None)  # VOICEVOX 的說明寫在它自己的區塊
     for key, bar in self.bars.items():
       bar.setValue(int(voice[key]))
     for key in ("pitch", "tone"):
@@ -1806,6 +2157,14 @@ class VoicePage(Page):
       voice[key] = value
       self.brain.save_soon()
 
+  def _set_voice_field(self, key, value):
+    self.config["voice"][key] = value
+    self.brain.save_soon()
+    self.refresh()
+
+  def _set_language(self):
+    self._set_voice_field("language", self.language.currentData())
+
   def _reset_tuning(self):
     self.brain.reset_tuning()
     self.refresh()
@@ -1817,7 +2176,7 @@ class VoicePage(Page):
 
   def _preview(self):
     set_status(self.status, "正在產生語音...", "busy")
-    self.brain.speech.say(PREVIEW_LINE, self.config.voice(self.brain.folder), fallback=False)
+    self.brain.speech.say(PREVIEW_LINE, self.brain.voice_settings(), fallback=False)
 
   # ----------------- 音色 -----------------
   def _voice_label(self, item) -> str:
@@ -2350,6 +2709,23 @@ class MemoryPage(Page):
     forget = QPushButton("全部遺忘", objectName="quiet")
     forget.clicked.connect(self._forget)
     self.body.addLayout(button_row(forget))
+
+    self.body.addWidget(section("備份與搬家"))
+    self.body.addWidget(hint(
+        "把設定、每個角色的記憶和日記、提醒和你的錄音存成一個檔案，換電腦或重灌之後可以還原。"
+        "API 金鑰不會放進去，換電腦後要重新貼上；內建大腦、本機配音和語音輸入要重新下載。"
+        "備份裡有你們聊過的私人內容，請不要傳給別人。"
+    ))
+    self.with_models = QCheckBox()
+    self.body.addWidget(self.with_models)
+    save = QPushButton("備份到檔案", objectName="primary")
+    save.clicked.connect(self._save_backup)
+    load = QPushButton("從備份還原")
+    load.clicked.connect(self._load_backup)
+    self.body.addLayout(button_row(save, load))
+    self.backup_status = QLabel(wordWrap=True)
+    self.backup_status.hide()
+    self.body.addWidget(self.backup_status)
     self.body.addStretch(1)
     brain.memory_edit_finishing.connect(self.flush)
     brain.memory_changed.connect(self.refresh)
@@ -2409,6 +2785,66 @@ class MemoryPage(Page):
     if self._timer.isActive():
       self._timer.stop()
       self._save()
+
+  def showEvent(self, event):
+    super().showEvent(event)
+    size = backup.models_size()  # 角色可能是剛匯入的，每次打開都重算
+    self.with_models.setText(f"一起備份匯入的 Live2D 角色（{size / 1e6:.0f} MB）")
+    self.with_models.setVisible(size > 0)
+    if not self.with_models.property("asked"):
+      self.with_models.setChecked(True)
+      self.with_models.setProperty("asked", True)
+
+  def _backup_note(self, text: str, state: str):
+    set_status(self.backup_status, text, state)
+    self.backup_status.setVisible(bool(text))
+
+  def _save_backup(self):
+    self.flush()
+    name = f"曉妤日記備份_{date.today():%Y%m%d}.zip"
+    path, _ = QFileDialog.getSaveFileName(
+        self, "備份到檔案", os.path.join(os.path.expanduser("~"), "Documents", name), "備份檔 (*.zip)"
+    )
+    if not path:
+      return
+    self._backup_note("正在備份...", "busy")
+    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    try:
+      removed = self.brain.export_backup(path, self.with_models.isVisible() and self.with_models.isChecked())
+    except (OSError, backup.BackupError) as e:
+      self._backup_note(f"備份失敗：{getattr(e, 'strerror', None) or e}", "bad")
+      return
+    finally:
+      QApplication.restoreOverrideCursor()
+    self._backup_note(
+        f"已備份到 {path}" + (f"。有 {removed} 個金鑰沒有放進去，還原後要重新貼上。" if removed else "。"), "good"
+    )
+
+  def _load_backup(self):
+    path, _ = QFileDialog.getOpenFileName(
+        self, "選擇備份檔", os.path.join(os.path.expanduser("~"), "Documents"), "備份檔 (*.zip)"
+    )
+    if not path:
+      return
+    try:
+      info = backup.inspect(path)
+    except backup.BackupError as e:
+      self._backup_note(str(e), "bad")
+      return
+    parts = [f"{info.characters} 個角色的記憶", f"{info.diary_days} 天的日記"]
+    if info.voices:
+      parts.append(f"{info.voices} 段錄音")
+    if info.models:
+      parts.append(f"{len(info.models)} 個 Live2D 角色")
+    answer = QMessageBox.question(
+        self, "從備份還原",
+        f"要還原 {info.created} 的備份嗎？（v{info.version}，裡面有{'、'.join(parts)}）\n\n"
+        "現在的設定、記憶、日記和提醒會換成備份裡的內容。原本的資料會先另存一份，不會不見。\n\n"
+        "按「是」之後曉妤日記會關掉，還原好會自己重新打開。",
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+    )
+    if answer == QMessageBox.StandardButton.Yes:
+      self.brain.request_restore(path)
 
   def _forget(self):
     answer = QMessageBox.question(self, "全部遺忘", "他會忘記所有對你的印象、日記和聊過的事，無法復原。確定嗎？")
@@ -2993,11 +3429,16 @@ class RecordingVoiceDialog(QDialog):
       button.setVisible(not missing)
       button.setEnabled(ready)
     self.listen.setEnabled(self._clip is not None)
-    self.note.setText(
-        "下載一次之後不用網路，文字和錄音都不會離開這台電腦。有獨立顯示卡時一句約等 1～4 秒，"
-        "只用處理器會慢一些。說話時約用 3 GB 記憶體。"
-        if self.local else self._sovits_note()
-    )
+    self.note.setText(self._local_note() if self.local else self._sovits_note())
+
+  @staticmethod
+  def _local_note() -> str:
+    text = ("下載一次之後不用網路，文字和錄音都不會離開這台電腦。有獨立顯示卡時一句約等 1～4 秒，"
+            "只用處理器會慢一些。說話時約用 3 GB 記憶體。")
+    memory = local_ai.memory_gb()
+    if memory <= 12:  # 8 GB 的電腦加上內建大腦，再開本機配音就不夠了
+      text += f"這台電腦只有 {round(memory)} GB 記憶體，和內建大腦一起用可能會很卡，建議先用微軟語音或 VOICEVOX。"
+    return text
 
   def _sovits_note(self) -> str:
     text = self.text.text().strip()
@@ -3250,7 +3691,13 @@ class ControlPanel(QWidget):
     side.addWidget(divider())
     footer = hint(f"v{VERSION}　·　自動儲存")
     footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    self.update_button = QPushButton(objectName="primary")
+    self.update_button.setToolTip("打開 GitHub 的下載頁")
+    self.update_button.clicked.connect(open_download_page)
+    side.addWidget(self.update_button)
     side.addWidget(footer)
+    brain.update_found.connect(self._show_update)
+    self._show_update(brain.new_version)
     self.stack = QStackedWidget()
     self._guard = WheelGuard(self)
     for key, page in self.pages.items():
@@ -3274,6 +3721,10 @@ class ControlPanel(QWidget):
     layout.addWidget(rail)
     layout.addWidget(self.stack, 1)
     self.nav.setCurrentRow(0)
+
+  def _show_update(self, version: str):
+    self.update_button.setText(f"有新版 v{version}")
+    self.update_button.setVisible(bool(version))
 
   def _switch(self, row):
     self.stack.setCurrentIndex(row)

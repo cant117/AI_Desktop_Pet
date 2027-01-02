@@ -16,6 +16,7 @@ from .local_ai import PROVIDER as BUILTIN_AI
 from .local_ai import installed, is_builtin
 from .persona import DEFAULT_CARD, build_persona, clean_card
 from .relation import RELATIONS, allowed, clean_relation, relation_prompt
+from . import voicevox
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if getattr(sys, "frozen", False):
@@ -48,6 +49,8 @@ CUSTOM_VOICE = "custom:"  # 聲音設定以此開頭時，代表使用匯入的�
 TUNING = ("pitch", "rate", "tone")
 GIRL_TUNING = {"pitch": -8, "rate": -9, "tone": 16}  # 預設聲音「曉伊少女」。少女感會讓聲音變快，用語速補回來
 PLAIN_TUNING = {"pitch": 10, "rate": 6, "tone": 0}  # 其他聲音
+JA_VOICES = {"ja-JP-NanamiNeural": "七海（女聲）", "ja-JP-KeitaNeural": "圭太（男聲）"}  # 微軟只有這兩個日文聲音
+JA_TUNING = {"ja-JP-NanamiNeural": {"pitch": 0, "rate": -4, "tone": 10}, "ja-JP-KeitaNeural": {"pitch": 0, "rate": 0, "tone": 0}}
 VOICE_FIELDS = ("role", *TUNING)  # 每個角色各自的聲音設定
 
 # 服務商範本。model 留空代表請使用者按「取得模型列表」挑選，避免寫死會過期的名稱。
@@ -139,7 +142,13 @@ DEFAULTS = {
         "enabled": True,
         "role": "zh-CN-XiaoyiNeural",
         "volume": 100,
+        "language": "zh",  # 念出來的語言。"ja" = 每句先翻成日文再念，畫面還是中文
+        "ja_role": "ja-JP-NanamiNeural",  # 用微軟語音念日文時的聲音
     },
+    "listening": "google",  # 語音輸入在哪裡辨識："google" 或 "local"（這台電腦）
+    "mic_stays_on": True,  # 本機辨識時，按一次麥克風就一直聽，再按一次才關
+    "short_spoken": True,  # 用說的時候，請他回短一點
+    "voicevox_folder": "",  # 使用者選的 VOICEVOX 資料夾，空白代表自動尋找
     "tts_services": [],  # 雲端配音服務：{"id", "name", "kind", "base_url", "model", "api_key"}，GPT-SoVITS 另有 "folder"
     # 匯入的音色：{"id", "name", "service", "voice"}。用錄音做的，voice 是錄音檔名，另有 "text" 和 "lang"
     "voices": [],
@@ -166,7 +175,9 @@ DEFAULTS = {
         "bedtime": "23:30",
     },
     "briefing": {"enabled": True, "city": "", "last": ""},
+    "updates": {"enabled": True, "told": ""},  # told：已經提醒過的新版本
     "hotkey": {"enabled": True, "keys": "Ctrl+Alt+P"},
+    "mic_hotkey": {"enabled": True, "keys": "Ctrl+Alt+M"},  # 開關麥克風
     # 每個角色的自訂內容：{資料夾: {"name", "view", "moods", "card", "relation", "voice"}}
     "characters": {},
     "apps": {
@@ -407,7 +418,13 @@ class Config:
     own = self.character(folder).get("voice") or {}
     voice = {**self.data["voice"], **PLAIN_TUNING, **own}
     voice["selected"] = voice["role"]
-    if voice["role"].startswith(CUSTOM_VOICE):
+    style = voicevox.style_of(voice["role"])
+    if style is not None:
+      voice["role"] = DEFAULTS["voice"]["role"]
+      voice["custom"] = {"service": {**voicevox.SERVICE, "folder": self.data["voicevox_folder"]}, "voice": str(style)}
+      voice.update(pitch=GIRL_TUNING["pitch"], tone=GIRL_TUNING["tone"])
+      voice["japanese"] = True  # VOICEVOX 只會說日文，一定要先翻譯
+    elif voice["role"].startswith(CUSTOM_VOICE):
       item = self.custom_voice(voice["role"])
       voice["role"] = DEFAULTS["voice"]["role"]  # 音色被刪除或服務失敗時的替代聲音
       if item and item["service"] == "edge":

@@ -301,10 +301,10 @@ class WarBrain(GameBrain):
       self.notice.emit(f"（要讓我對{'和'.join(names)}宣戰嗎？）")
 
   # ----------------- 聊天 -----------------
-  def send(self, text: str) -> None:
+  def send(self, text: str, spoken: bool = False) -> None:
     if self.at_war and self.war.proposal and not self.rules.wants_game(text) and not orders.is_question(text):
       self.war.proposal = None  # 拒絕了，或聊到別的事。之後的「好」不能算是同意
-    super().send(text)
+    super().send(text, spoken)
 
   def _ask(self, prompt, hint, tools=True, **extra) -> None:
     request = extra.setdefault("remember", prompt)

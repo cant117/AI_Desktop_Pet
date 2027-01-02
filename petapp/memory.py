@@ -9,7 +9,7 @@ import uuid
 from .companion import parse_birthday, planned_event
 from .config import REMINDER_FILE, read_json, write_json
 from .diary import (
-    _features, day_label, fact_key, is_event, is_grounded, is_over, match_score,
+    _QUESTION, _features, day_label, fact_key, is_event, is_grounded, is_over, match_score,
     mentioned_days, pin_dates, query_words, statements, transcript,
     verified_entry,
 )
@@ -122,6 +122,29 @@ def note_facts(data: dict, query: str, stats: dict) -> list:
   return facts
 
 
+# 她還不知道主人哪方面的事：(欄位, 知道的話會出現的詞, 要問的事)。詞是空的代表那欄有兩項以上就算知道。
+CURIOUS = (
+    ("profile", ("學校", "工作", "上班", "讀", "系", "公司", "大學", "高中", "學生", "老師"), "主人在讀書還是在工作、做什麼"),
+    ("games", (), "主人平常喜歡玩什麼遊戲，或空閒時都做什麼"),
+    ("habits", (), "主人喜歡吃什麼、有什麼小習慣"),
+    ("profile", ("貓", "狗", "寵物", "家人", "爸", "媽", "哥", "姊", "姐", "弟", "妹"), "主人家裡有誰、有沒有養寵物"),
+)
+CURIOUS_PER_DAY = 2  # 一天最多好奇幾次，太常問會像在填問卷
+CURIOUS_GAP = 6  # 至少隔幾句才再問
+CURIOUS_AGAIN_DAYS = 7  # 問過還是不知道，隔幾天才再問同一件事
+
+
+def curious_topic(memory: dict, asked: dict, today: date) -> str:
+  """回傳還不知道、最近也沒問過的事，沒有就是空字串。asked 是 {要問的事: 問的日期}。"""
+  for field, words, topic in CURIOUS:
+    items = memory.get(field, [])
+    known = any(w in item for item in items for w in words) if words else len(items) >= 2
+    last = asked.get(topic)
+    if not known and not (last and (today - date.fromisoformat(last)).days < CURIOUS_AGAIN_DAYS):
+      return topic
+  return ""
+
+
 def memory_prompt(data: dict, today: date = None, stats=None, cares=None) -> str:
   data = select_memory(data, today or date.today(), stats=stats, cares=cares)
   return format_memory(data, today, stats)
@@ -166,10 +189,12 @@ def diary_prompt(name: str, persona: str, memory: dict, turns: list, day: date) 
       "diary：用「我」的口吻寫 1～4 句日記，稱呼對方「主人」，代稱用「他」。主人說的具體內容都要寫清楚，"
       "例如名字、日期、地點、數字、作品和心情，日期照括號裡的寫。只寫真的發生過的事，"
       "每件事各寫一句，不加推測、建議或未提到的情緒。你自己說的話可能有錯，不要當成主人的事。\n"
-      "add：主人親口說的新資訊，每項一句短句，只放以後還用得到的，沒有就留空。"
-      "profile 放名字、生日、家人、寵物、工作或學校；habits 放喜歡、討厭和習慣；"
-      "games 放常玩的遊戲和活動；notes 放近期的計畫、心情和原因。保留原本的主詞、否定和數字，"
-      "提問、假設及轉述都不算主人的偏好。\n"
+      "add：主人親口說的新資訊，寧可多記也不要漏，每項一句短句，寫清楚是誰的事（例如「主人的貓叫麻糬」），一項只寫一件事，沒有就留空。"
+      "profile 放名字、生日、年紀、學校科系年級、工作、住的地方，以及家人、朋友、寵物的名字、種類和關係；"
+      "habits 放喜歡和討厭的東西、不敢或不能吃的、作息、習慣和正在學的技能或軟體；"
+      "games 放常玩的遊戲、常用的角色、常做的活動和正在追的作品；"
+      "notes 放近期的計畫、擔心的事、心情和原因，心情要連原因一起寫（例如「下週三面試，很緊張」）。"
+      "保留原本的主詞、否定和數字，提問、假設及轉述都不算主人的偏好。\n"
       "remove：目前記得的事裡，被主人更正而不再正確的項目，原文照抄，沒有就留空。\n"
       '格式：{"diary": "", "add": {"profile": [], "habits": [], "games": [], "notes": []}, "remove": []}',
   )
@@ -219,6 +244,29 @@ _PREFERENCE = re.compile(
 )
 
 
+_PET = re.compile(
+    r"(?:我|我家|家裡)的?(貓咪|貓|狗狗|狗|兔子|倉鼠|鸚鵡|烏龜|刺蝟)(?:叫做?|名字叫)?"
+    r"(?![很超好也都會是在今有不真還最已就又才])([\u4e00-\u9fff]{1,4}?)(?=[會是很都也好超在今又]|$)"
+)
+_RELATION = re.compile(
+    r"(?![他她這那])([\u4e00-\u9fffA-Za-z]{1,4})是我的?"
+    r"((?:高中|國中|國小|大學|研究所|公司|以前的)?(?:好朋友|朋友|同學|室友|同事|學長|學姊|學姐|學弟|學妹|表哥|表姊|表姐|表弟|表妹|堂哥|堂姊|堂姐|堂弟|堂妹))"
+)
+
+
+def _people(part: str) -> tuple:
+  """寵物的名字和朋友是誰很重要，小模型卻常漏掉或弄丟名字，用原話直接記。
+  回傳 (要記的句子, 名字, 關係)，沒有就是空字串。"""
+  text = part.strip("。！!～~ ")
+  pet = _PET.search(text)
+  if pet and not _QUESTION.search(text):
+    return f"主人的{pet[1]}叫{pet[2]}", pet[2], pet[1][0]
+  relation = _RELATION.fullmatch(text)
+  if relation:
+    return f"{relation[1]}是主人的{relation[2]}", relation[1], relation[2][-2:]
+  return "", "", ""
+
+
 def _preference(text: str):
   """只比對簡單、主詞明確的偏好，不把「咖啡」和「咖啡牛奶」當成同一件事。"""
   match = _PREFERENCE.fullmatch(text.strip("。！ "))
@@ -233,10 +281,7 @@ def _preference(text: str):
 def check_changes(turns: list, day: date, diary: str, add: dict, remove: list) -> tuple:
   """小模型會編造或亂刪，只留下主人真的說過的，並補上日期。"""
   said = "\n".join(pin_dates(text, day) for _, text, _ in turns if not is_event(text))
-  add = {
-      field: [pin_dates(item, day) for item in items if len(item) <= 80 and is_grounded(item, said)]
-      for field, items in add.items()
-  }
+  add = {field: [pin_dates(item, day) for item in _grounded_parts(items, said)] for field, items in add.items()}
   # 小模型有時把同一個有日期的行程也放進永久資料，結果取消後仍會被提起。
   for field in ("profile", "habits", "games"):
     for item in list(add.get(field, [])):
@@ -248,6 +293,9 @@ def check_changes(turns: list, day: date, diary: str, add: dict, remove: list) -
           add.setdefault("notes", []).append(item)
   corrections = []
   for part, actor in statements(said):
+    fact, name, kind = _people(part)
+    if fact and not any(name in item and kind in item for items in add.values() for item in items):
+      add.setdefault("profile", []).append(fact)
     if actor:
       continue
     if _CORRECTION.search(part):
@@ -269,9 +317,41 @@ def check_changes(turns: list, day: date, diary: str, add: dict, remove: list) -
       add.setdefault("notes", []).append(part)
     if _MOOD.search(part) and part.startswith(("我", "有點", "真的", "好", "很")):
       if not any(part in note for note in add.get("notes", [])):
-        add.setdefault("notes", []).append(part)
+        # 只記「好緊張」以後看不懂，整句比較短時連原因一起記
+        whole = next((s.strip() for s in re.split(r"[。！!；;\n?？]", said) if part in s), part)
+        note = whole if len(whole) <= 40 and not _QUESTION.search(whole) else part
+        note = "主人" + note[1:] if note.startswith("我") else note  # 角色讀到「我」會當成自己的事
+        notes = add.setdefault("notes", [])
+        same = next((i for i, other in enumerate(notes) if _similar(note, other)), None)
+        moods = [re.sub("^[好很]", "", m) for m in _MOOD.findall(note)]
+        if same is None:
+          notes.append(note)
+        elif not all(m in notes[same] for m in moods):
+          notes[same] = note  # 模型只寫了事情、漏了心情，用原話的整句
   remove = [item for item in remove if any(is_grounded(item, part, correction=True) for part in corrections)]
   return verified_entry(pin_dates(diary, day), turns, day), add, remove
+
+
+def _grounded_parts(items: list, said: str) -> list:
+  """小模型常把好幾件事寫成一句，只要一件對不上就整句被丟掉。對不上時拆開，留下對得上的部分。"""
+  kept = []
+  for item in items:
+    if len(item) > 80 or item.startswith(("是", "的")):  # 沒有主詞，不知道在說誰
+      continue
+    if is_grounded(item, said):
+      kept.append(item)
+      continue
+    parts = [p.strip() for p in re.split(r"[，,；;]", item)]
+    if len(parts) > 1:
+      # 「玩了三場」這種碎片沒有意義，至少要有兩個詞
+      kept += [p for p in parts if len(_features(p)) >= 2 and not p.startswith(("是", "的")) and is_grounded(p, said)]
+  return kept
+
+
+def _similar(a: str, b: str) -> bool:
+  """兩句心情講的是同一件事：詞重疊一半以上。"""
+  x, y = set(_features(a)), set(_features(b))
+  return bool(x and y) and len(x & y) >= 0.5 * min(len(x), len(y))
 
 
 def merge_memory(memory: dict, add: dict, remove: list) -> dict:

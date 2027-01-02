@@ -4,7 +4,7 @@ import json
 import os
 import time
 
-from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QCursor, QGuiApplication, QIcon
 from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PyQt6.QtWebEngineWidgets import QWebEngineView
@@ -35,6 +35,19 @@ BUBBLE_LIMIT = 220
 BUBBLE_SECONDS = 20
 PONDER_MS = 1500  # 回覆比這個時間還慢，才做出思考的動作
 DRAG_THRESHOLD = 6
+
+
+# Live2D 載入失敗的原因（網頁的 console 會寫出代號）
+LOAD_FAILED = {
+    "offline": "Live2D 角色要連上網路才能顯示（每次都要從 Live2D 官網載入元件），現在連不上",
+    "no-webgl": "這台電腦不能用顯示卡加速（像是遠端桌面或顯示卡驅動程式太舊），Live2D 角色需要它",
+    "model": "這個角色載入失敗，模型檔可能不完整或版本不支援",
+}
+
+
+def load_failed_reason(message: str) -> str:
+  reason = message.removeprefix("[Live2D] load failed:").split()[:1]
+  return LOAD_FAILED.get(reason[0] if reason else "", LOAD_FAILED["model"])
 
 
 class PetPage(QWebEnginePage):
@@ -93,6 +106,7 @@ class PetWindow(QWidget):
 
     self.apply_appearance()
     self._restore_position()
+    self._watch_screens()
     self.say("我來囉！雙擊我可以打開控制面板")
 
   # ----------------- 建立介面 -----------------
@@ -115,9 +129,7 @@ class PetWindow(QWidget):
         QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True
     )
     page.model_ready.connect(self._on_model_ready)
-    page.model_failed.connect(
-        lambda _: self._on_model_failed("這個角色載入失敗，可能是網路問題或模型版本不支援")
-    )
+    page.model_failed.connect(lambda message: self._on_model_failed(load_failed_reason(message)))
     self.web.setPage(page)
     self.web.setStyleSheet("background: transparent;")
     self.web.setAcceptDrops(False)  # 交給外層視窗處理，否則網頁會直接打開檔案
@@ -156,6 +168,7 @@ class PetWindow(QWidget):
     row.setSpacing(4)
     self.input = QLineEdit(placeholderText="跟我說點什麼...")
     self.input.returnPressed.connect(self._send)
+    self.input.textEdited.connect(lambda text: text and self.brain.prepare_voice())
     self.mic_button = QPushButton("🎙️", checkable=True, toolTip="語音輸入")
     self.mic_button.setFixedWidth(32)
     self.mic_button.clicked.connect(self._toggle_mic)
@@ -310,13 +323,40 @@ class PetWindow(QWidget):
     self._relayout()
     saved = self.config["appearance"]["position"]
     if isinstance(saved, list) and len(saved) == 2:
-      anchor = QPoint(int(saved[0]), int(saved[1]))
-      # 外接螢幕拔掉時，避免桌寵留在看不到的地方
-      center = anchor + QPoint(self.width() // 2, -self.height() // 2)
-      if QGuiApplication.screenAt(center):
-        self._stand_at(anchor + QPoint(self.width() // 2, 0))
-        return
-    self._stand_at_default()
+      self._stand_at(QPoint(int(saved[0]), int(saved[1])) + QPoint(self.width() // 2, 0))
+      self._keep_on_screen()
+    else:
+      self._stand_at_default()
+
+  def _watch_screens(self):
+    """開著的時候拔掉螢幕、改解析度或縮放，也要把桌寵搬回看得到的地方。"""
+    app = QGuiApplication.instance()
+    app.screenAdded.connect(self._watch_screen)
+    app.screenRemoved.connect(lambda _: QTimer.singleShot(500, self._keep_on_screen))
+    for screen in QGuiApplication.screens():
+      self._watch_screen(screen)
+
+  def _watch_screen(self, screen):
+    screen.availableGeometryChanged.connect(lambda _: QTimer.singleShot(500, self._keep_on_screen))
+
+  def _keep_on_screen(self):
+    """超出螢幕四分之一以上才搬。只超出一點（自己放在邊緣）就不動。"""
+    if self._stand is None:
+      return
+    rect = QRect(self._stand.x() - self.width() // 2, self._stand.y() - self.height(), self.width(), self.height())
+    screen = QGuiApplication.screenAt(rect.center())
+    if screen is None:  # 原本的螢幕不見了
+      self._stand_at_default()
+      self._save_position()
+      return
+    area = screen.availableGeometry()
+    shown = rect.intersected(area)
+    if shown.width() * 4 >= rect.width() * 3 and shown.height() * 4 >= rect.height() * 3:
+      return
+    x = min(max(rect.left(), area.left()), area.right() + 1 - rect.width())
+    y = min(max(rect.top(), area.top()), area.bottom() + 1 - rect.height())
+    self._stand_at(QPoint(x + rect.width() // 2, y + rect.height()))
+    self._save_position()
 
   def _stand_at(self, point: QPoint):
     self._stand = point
@@ -472,7 +512,11 @@ class PetWindow(QWidget):
 
   def _toggle_mic(self):
     self.mic_button.setChecked(True)  # 結束時由 listening_changed 還原
-    self.brain.listen()
+    self.brain.press_mic()
+
+  def press_mic(self):
+    """全域快捷鍵：開關麥克風。"""
+    self._toggle_mic()
 
   def hideEvent(self, event):
     self._track_timer.stop()

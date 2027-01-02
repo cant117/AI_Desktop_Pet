@@ -23,8 +23,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PIL import Image
 from PyQt6.QtWebEngineWidgets import QWebEngineView  # noqa: F401  要在 QApplication 之前匯入
 from PyQt6 import sip
-from PyQt6.QtCore import QPoint
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QPoint, QRect
+from PyQt6.QtGui import QGuiApplication
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QWidget
 import requests
 
 from petapp import llm, local_ai, panel, system, tts, weather
@@ -53,7 +55,7 @@ from petapp.live2d import (
 from petapp.llm import Cancelled, LLMClient, LLMError, is_ollama
 from petapp import diary
 from petapp.memory import ReminderStore, check_changes, first_due, memory_prompt, merge_memory, parse_diary, select_memory
-from petapp.pet_window import PetWindow
+from petapp.pet_window import LOAD_FAILED, PetWindow, load_failed_reason
 from petapp.persona import CHAT_NOTE, DEFAULT_CARD, clean_card, doing, from_file, to_file
 from petapp.state import StateStore
 from petapp.text import (
@@ -1529,6 +1531,48 @@ class BrainTest(unittest.TestCase):
     self.brain.close()
     self.temp.cleanup()
 
+  def test_taken_hotkeys_move_to_spares(self):
+    taken = {"Ctrl+Alt+P", "Ctrl+Alt+M", "Ctrl+Alt+F9"}
+    config = self.brain.config
+    config["hotkey"].update(enabled=True, keys="Ctrl+Alt+P")
+    config["mic_hotkey"].update(enabled=True, keys="Ctrl+Alt+M")
+    page = panel.LookPage(self.brain, lambda: None, lambda name: config[name]["keys"] not in taken)
+    moved = page.fix_hotkeys()
+    self.assertEqual(config["hotkey"]["keys"], "Ctrl+Shift+F9")  # 第一個備用的也被占了，再換下一個
+    self.assertEqual(config["mic_hotkey"]["keys"], "Ctrl+Alt+F10")
+    self.assertEqual(page._keys["hotkey"].keySequence().toString(), "Ctrl+Shift+F9")
+    self.assertEqual(len(moved), 2)
+    self.assertIn("Ctrl+Alt+P", moved[0])
+    # 備用的全都不能用，就保留原本的，讓主人自己換
+    config["hotkey"]["keys"] = "Ctrl+Alt+P"
+    page = panel.LookPage(self.brain, lambda: None, lambda name: False)
+    config["mic_hotkey"]["enabled"] = False
+    self.assertEqual(page.fix_hotkeys(), [])
+    self.assertEqual(config["hotkey"]["keys"], "Ctrl+Alt+P")
+    page.deleteLater()
+
+  def test_curious_questions_are_rare(self):
+    """還不認識主人時偶爾順口問一句：隔幾句、一天最多兩次，主人問問題或心情不好時不問。"""
+    self.brain._recall = lambda text, today: ("", False, None)
+    self.brain.config["idle_chat"]["enabled"] = True
+    for i in range(20):
+      self.brain.send(f"今天吃了第{i}碗麵")
+    hinted = [i for i, (prompt, _) in enumerate(self.asked) if "你還不知道" in prompt]
+    self.assertEqual(len(hinted), 2)
+    self.assertGreaterEqual(hinted[0], 5)
+    self.assertGreaterEqual(hinted[1] - hinted[0], 6)
+    self.assertEqual(len(self.brain.state["curious"]["asked"]), 2)
+    self.brain.state["curious"]["count"] = 0
+    self.asked.clear()
+    for text in ("你喜歡吃什麼？", "我今天好難過，被罵了", "我好累喔今天上班"):
+      self.brain._since_curious = 99
+      self.brain.send(text)
+    self.assertFalse(any("你還不知道" in p for p, _ in self.asked))
+    self.brain.config["idle_chat"]["enabled"] = False
+    self.brain._since_curious = 99
+    self.brain.send("今天天氣很好出去走走")
+    self.assertNotIn("你還不知道", self.asked[-1][0])
+
   def test_groq_button_switches_only_after_key(self):
     self.brain.warm_up = lambda: None
     page = panel.ApiPage(self.brain)
@@ -2026,6 +2070,69 @@ class BrainTest(unittest.TestCase):
     window.tray.hide()
     window.close()
     sip.delete(window)  # 網頁元件要在程式結束前刪掉，否則會當掉
+
+  def test_pet_comes_back_when_screens_change(self):
+    area = QGuiApplication.primaryScreen().availableGeometry()
+    screen = QGuiApplication.primaryScreen()
+    before = screen.receivers(screen.availableGeometryChanged)
+    window = PetWindow(self.brain)
+    self.assertEqual(screen.receivers(screen.availableGeometryChanged), before + 1)
+    window.show()
+    self.app.processEvents()
+    w, h = window.width(), window.height()
+
+    def shown():
+      self.app.processEvents()
+      frame = QRect(window.x(), window.y(), w, window.height())
+      part = frame.intersected(area)
+      return part.width() * part.height() / (frame.width() * frame.height())
+
+    window._stand = QPoint(area.right() + 3000, area.bottom())  # 原本在拔掉的螢幕上
+    window._keep_on_screen()
+    self.assertEqual(shown(), 1)
+    self.assertEqual(self.brain.config["appearance"]["position"][1], window._stand.y())
+    window._stand = QPoint(area.right() - w // 6, area.bottom())  # 改了縮放，右半邊被切掉
+    window._keep_on_screen()
+    self.assertEqual(shown(), 1)
+    edge = QPoint(area.right() - w // 2 + w // 10, area.bottom())  # 自己放在邊緣，只超出一點
+    window._stand = edge
+    window._keep_on_screen()
+    self.assertEqual(window._stand, edge)
+    window.tray.hide()
+    window.close()
+    sip.delete(window)
+
+  def test_small_computers_get_lighter_choices(self):
+    with mock.patch.object(local_ai, "memory_gb", return_value=7.8):
+      self.assertEqual(local_ai.recommended(), "gemma-4-e2b")
+      self.assertIn("只有 8 GB 記憶體", panel.RecordingVoiceDialog._local_note())
+    with mock.patch.object(local_ai, "memory_gb", return_value=31.2):
+      self.assertEqual(local_ai.recommended(), "qwen3.5-4b")
+      self.assertNotIn("只有", panel.RecordingVoiceDialog._local_note())
+
+  def test_live2d_failures_say_why(self):
+    self.assertEqual(load_failed_reason("[Live2D] load failed: offline PIXI is not defined"), LOAD_FAILED["offline"])
+    self.assertEqual(load_failed_reason("[Live2D] load failed: no-webgl Could not create context"), LOAD_FAILED["no-webgl"])
+    self.assertEqual(load_failed_reason("[Live2D] load failed: model bad moc"), LOAD_FAILED["model"])
+    self.assertEqual(load_failed_reason("[Live2D] load failed: 奇怪的訊息"), LOAD_FAILED["model"])
+    self.assertEqual(load_failed_reason("[Live2D] load failed:"), LOAD_FAILED["model"])
+
+  def test_big_windows_fit_small_screens(self):
+    area = QGuiApplication.primaryScreen().availableGeometry()
+    window = QWidget()
+    window.setMinimumSize(300, 200)
+    window.resize(area.width() + 400, area.height() + 400)
+    window.move(area.left() + 200, area.top() + 100)
+    fitter = panel.FitToScreen()
+    self.app.installEventFilter(fitter)
+    try:
+      window.show()
+      QTest.qWait(200)
+      self.assertTrue(area.contains(window.frameGeometry()), (area, window.frameGeometry()))
+      self.assertGreaterEqual(window.width(), 300)
+    finally:
+      self.app.removeEventFilter(fitter)
+      window.close()
 
   def test_letter_is_written_once(self):
     self.brain.bond.data["affinity"] = 44.5

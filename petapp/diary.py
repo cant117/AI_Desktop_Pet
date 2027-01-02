@@ -124,10 +124,13 @@ _COMMON_WORDS = {
 _ASKS_MEMORY = re.compile(r"記得|記不記|忘了|忘記|上次|之前|以前|那天|那次|[說提聊講]過|日記|叫什麼|哪一?天|幾號|生日.*嗎|什麼時候")
 
 
+_GLUE = set("的了是嗎呢吧啊呀喔哦喵")  # 「資工系大三的學生」裡的「三的」「的學」不算詞
+
+
 def _tokens(text: str) -> dict:
   """回傳 {詞: 權重}。中文沒有空格，用相鄰兩個字當作詞，單字只當輔助。"""
   found = {}
-  for run in _TOKEN.findall(text.lower()):
+  for run in _TOKEN.findall(text.lower().replace("主人", " ")):
     if re.match(r"[a-z0-9]", run):
       if len(run) > 1:
         found[run] = 1.5
@@ -137,7 +140,7 @@ def _tokens(text: str) -> dict:
         found.setdefault(char, 0.3)
     for i in range(len(run) - 1):
       pair = run[i : i + 2]
-      if pair not in _COMMON_WORDS and not _COMMON.issuperset(pair):
+      if pair not in _COMMON_WORDS and not _COMMON.issuperset(pair) and not _GLUE & set(pair):
         found[pair] = 1.0
   return found
 
@@ -177,7 +180,8 @@ def statements(said: str):
       part = part.strip()
       if not part:
         continue
-      other = _OTHER.search(part)
+      # 「跟朋友打遊戲」「陪媽媽逛街」的主詞還是主人
+      other = next((m for m in _OTHER.finditer(part) if not re.search(r"[跟和與陪幫找帶替對給向]$", part[:m.start()])), None)
       if other:
         actor = other[0]
       elif part.startswith(("我", "主人")):

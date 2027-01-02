@@ -137,7 +137,11 @@
         console.log('[Live2D] ready ' + config.settings.url);
       } catch (err) {
         if (token !== loadToken) return;
-        console.error('[Live2D] load failed: ' + (err && err.message || err));
+        // 分出原因，使用者才知道要連網路、換電腦設定，還是模型檔有問題
+        let reason = 'model';
+        if (typeof PIXI === 'undefined' || !PIXI.live2d || typeof Live2DCubismCore === 'undefined') reason = 'offline';
+        else if (!document.createElement('canvas').getContext('webgl')) reason = 'no-webgl';
+        console.error('[Live2D] load failed: ' + reason + ' ' + (err && err.message || err));
       }
     }
 

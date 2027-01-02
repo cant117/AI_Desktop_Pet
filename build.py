@@ -51,11 +51,16 @@ GUIDE = """曉妤日記
 5. 想改他的個性，到「角色人設」。同一頁的「你和他的關係」可以選妹妹、家人、朋友或戀人，
    都有寫好的內容，可以直接用，也可以自己改。「戀人」只能給基本資料寫明滿 18 歲的角色，內建的曉妤不能選。
 6. 右鍵點他可以打開聊天視窗、下五子棋、播放陪讀聲音。你的生日可以在「互動與作息」填。
-7. 開機自動啟動預設是關閉的，可以在「外觀與啟動」打開。
+7. 按桌寵的麥克風按鈕或 Ctrl+Alt+M 可以用說的。預設由 Google 辨識，到「語音」下載本機語音輸入（163 MB）後，聲音就不會離開電腦，而且按一次就能一直聊，再按一次才關。
+8. 開機自動啟動預設是關閉的，可以在「外觀與啟動」打開。有新版本時會提醒你，也在同一頁關閉。
+9. 換電腦或重灌前，到「關係與記憶」按「備份到檔案」。金鑰不會放進去，還原後要重新貼上。
+10. 想聽日文語音，到「語音」把「說的語言」改成日文，畫面還是中文。
+    想要動畫風的少女聲，在「聲音」選 VOICEVOX 的角色，按「下載並安裝 VOICEVOX」（下載約 2.1 GB，裝好約 400 MB）。
+11. 遇到問題時，%APPDATA%\\AI_Desktop_Pet\\錯誤紀錄.txt 會記下發生了什麼，回報時可以附上。
 
 Windows 可能會顯示「已保護您的電腦」，這是因為程式沒有購買數位簽章。
 設定、金鑰（已加密）、記憶和日記存在 %APPDATA%\\AI_Desktop_Pet，刪除該資料夾就會全部清除。
-內建大腦和本機配音的檔案在 %LOCALAPPDATA%\\AI_Desktop_Pet，可以分別在「API 連線」和「語音」刪除。
+內建大腦、本機配音和本機語音輸入的檔案在 %LOCALAPPDATA%\\AI_Desktop_Pet，可以在「API 連線」和「語音」刪除。
 移除：用安裝檔裝的，到 Windows 設定的「已安裝的應用程式」移除，設定、記憶和日記會保留。
 用 ZIP 的，先關閉開機自動啟動，再刪除資料夾。
 
@@ -94,6 +99,7 @@ def main() -> None:
         "--icon", str(ROOT / "assets/icon.ico"),
         "--distpath", f"{temp}/dist", "--workpath", f"{temp}/work", "--specpath", temp,
         "--collect-data", "speech_recognition",
+        "--collect-binaries", "sherpa_onnx", "--hidden-import", "sherpa_onnx",
     ]
     for item in RESOURCES:
       arguments += ["--add-data", f"{ROOT / item}{os.pathsep}{Path(item).parent}"]
@@ -103,6 +109,7 @@ def main() -> None:
     trim(app)
     (app / "使用說明.txt").write_text(GUIDE, encoding="utf-8-sig")
     shutil.copyfile(ROOT / "LICENSE", app / "LICENSE.txt")
+    shutil.copyfile(ROOT / "第三方授權.txt", app / "第三方授權.txt")
     files = [f for f in app.rglob("*") if f.is_file()]
     bad = [
         f for f in files

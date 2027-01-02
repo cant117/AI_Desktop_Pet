@@ -388,6 +388,9 @@ class GameBrain(Brain):
     self.listening_changed.emit(True)
     self._mic_notice("麥克風開著，直接跟我說話就好")
 
+  def watch_updates(self) -> None:
+    """正式版的更新提醒不適用於實驗版。"""
+
   def close_mic(self, quiet: bool = False) -> None:
     if self.mic:
       self.mic.cancel()

@@ -14,7 +14,7 @@ import wave
 import edge_tts
 import requests
 
-from . import local_voice, sovits
+from . import local_voice, sovits, voicevox
 from .config import LOCAL_SERVICE, LOCAL_VOICE, decrypt_key, direct_local, is_local, new_id
 from .errors import LLMError
 
@@ -60,6 +60,7 @@ EDGE = "edge"  # 微軟免費音色，不需要新增服務
 EDGE_NAME = "微軟（免費）"
 
 SAMPLED = ("gptsovits", LOCAL_VOICE)  # 這兩種在自己的電腦上，照著一段錄音配音
+ON_THIS_PC = SAMPLED + ("voicevox",)  # 在自己電腦上配音，失敗時不能沒說一聲就改傳給微軟
 LANGUAGES = {"zh": "中文", "en": "英文", "ja": "日文", "ko": "韓文", "yue": "粵語"}
 
 MAX_AUDIO = 20 * 1024 * 1024
@@ -196,7 +197,7 @@ def _need_key(service: dict) -> None:
 # ----------------- 合成 -----------------
 def parallel_limit(service: dict) -> int:
   """同時合成幾句。Fish Audio 免費帳號可以同時 5 個請求，其他服務保守一點。"""
-  if service["kind"] in SAMPLED:
+  if service["kind"] in ON_THIS_PC:
     return 1  # 自己的電腦一次念一句最快
   return 4 if service["kind"] == "fish" else 2
 
@@ -210,6 +211,11 @@ def supports_speed(service: dict) -> bool:
 
 def synthesize(service: dict, voice: str, text: str, rate: int, sample: dict = None) -> bytes:
   """rate 是語速的百分比變化，例如 10 代表快 10%。sample 是用錄音做的音色才有的錄音資料。"""
+  if service["kind"] == "voicevox":
+    try:
+      return voicevox.synthesize(int(voice), text, 1 + rate / 100, service.get("folder", ""))
+    except LLMError as e:
+      raise TTSError(str(e)) from e
   if service["kind"] in SAMPLED:
     if not sample:
       raise TTSError("這個音色沒有錄音，請用「用錄音做音色」重新加入")
@@ -274,12 +280,26 @@ def _spoken_in(sample: dict) -> str:
   return sample["text"] if matches(sample["text"], seconds) else ""
 
 
-def warm(service: dict, sample: dict) -> None:
-  """角色開始想回覆時就先準備，第一句才不用多等。"""
+def warm(service: dict, sample: dict, voice: str = "") -> None:
+  """主人開始打字、或角色開始想回覆時就先準備，第一句才不用多等。"""
   if service["kind"] == LOCAL_VOICE:
     local_voice.engine.warm(sample["path"])
+  elif service["kind"] == "voicevox":
+    if voice.isdigit() and not _warming.locked():
+      threading.Thread(target=_warm_voicevox, args=(service, int(voice)), daemon=True).start()
   elif service.get("folder") and not sovits.runner.running:
     threading.Thread(target=_warm, args=(service, sample), daemon=True).start()
+
+
+_warming = threading.Lock()
+
+
+def _warm_voicevox(service: dict, style: int) -> None:
+  with _warming:
+    try:
+      voicevox.prepare(style, service.get("folder", ""))  # 啟動和載入聲音要幾秒，邊打字、邊等 AI 回答邊準備
+    except (LLMError, KeyError):
+      pass  # 真的要念的時候會再回報
 
 
 def _warm(service: dict, sample: dict) -> None:
