@@ -15,6 +15,7 @@ RUN_NAME = "AI_Desktop_Pet"
 MUTEX_NAME = "XiaoyuDiary_Running"  # 和 installer/setup.iss 的 AppMutex 相同
 WM_HOTKEY = 0x0312
 HOTKEY_ID = 0x4150
+MIC_HOTKEY_ID = 0x4151
 MODIFIERS = {"ALT": 0x1, "CTRL": 0x2, "SHIFT": 0x4, "META": 0x8}
 MOD_NOREPEAT = 0x4000
 
@@ -63,8 +64,9 @@ def parse_hotkey(text: str):
 
 class GlobalHotkey(QAbstractNativeEventFilter):
 
-  def __init__(self, app, callback):
+  def __init__(self, app, callback, hotkey_id: int = HOTKEY_ID):
     super().__init__()
+    self._id = hotkey_id
     self._app = app
     self._callback = callback
     self._active = False
@@ -80,14 +82,14 @@ class GlobalHotkey(QAbstractNativeEventFilter):
       return False
     self._active = bool(
         ctypes.windll.user32.RegisterHotKey(
-            None, HOTKEY_ID, parsed[0] | MOD_NOREPEAT, parsed[1]
+            None, self._id, parsed[0] | MOD_NOREPEAT, parsed[1]
         )
     )
     return self._active
 
   def _unregister(self):
     if self._active:
-      ctypes.windll.user32.UnregisterHotKey(None, HOTKEY_ID)
+      ctypes.windll.user32.UnregisterHotKey(None, self._id)
       self._active = False
 
   def close(self):
@@ -97,7 +99,7 @@ class GlobalHotkey(QAbstractNativeEventFilter):
   def nativeEventFilter(self, event_type, message):
     if event_type == b"windows_generic_MSG":
       msg = wintypes.MSG.from_address(int(message))
-      if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+      if msg.message == WM_HOTKEY and msg.wParam == self._id:
         self._callback()
         return True, 0
     return False, 0

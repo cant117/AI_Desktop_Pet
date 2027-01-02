@@ -147,6 +147,12 @@ class StateStore:
         for note, stage in (cares if isinstance(cares, dict) else {}).items()
         if isinstance(stage, str) and stage in STAGES
     }
+    curious = state.get("curious")  # 想多認識主人：{"day": 日期, "count": 那天問了幾次, "asked": {要問的事: 日期}}
+    if not (isinstance(curious, dict) and _is_day(curious.get("day")) and isinstance(curious.get("count"), int)
+            and isinstance(curious.get("asked"), dict)):
+      curious = {"day": date.today().isoformat(), "count": 0, "asked": {}}
+    curious["asked"] = {k: v for k, v in curious["asked"].items() if isinstance(k, str) and _is_day(v)}
+    state["curious"] = curious
     if not isinstance(state.get("celebrated"), str):
       state["celebrated"] = ""  # 最近一次慶祝重要日子的日期
     state["story"] = clean_progress(state.get("story"))

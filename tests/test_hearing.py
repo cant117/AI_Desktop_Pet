@@ -325,7 +325,7 @@ class PressMicTest(HearingFolder):
     self.brain = self.make_brain()
     self.brain.use_local_hearing(True)
     self.sent, self.states = [], []
-    self.brain.send = self.sent.append
+    self.brain.send = lambda text, spoken=False: self.sent.append(text)
     self.brain.listening_changed.connect(self.states.append)
     for patch in (mock.patch.object(open_mic.OpenMic, "start"), mock.patch.object(open_mic.OpenMic, "wait", return_value=True)):
       patch.start()

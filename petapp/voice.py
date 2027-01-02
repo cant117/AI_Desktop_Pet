@@ -15,8 +15,10 @@ import pygame
 import speech_recognition as sr
 
 from . import hearing
-from .text import SentenceSplitter, delivery, speakable
-from .tts import SAMPLED, TTSError, download_sample, parallel_limit, synthesize, warm
+from .config import JA_TUNING
+from .errors import LLMError
+from .text import SentenceSplitter, delivery, japanese_line, speakable
+from .tts import ON_THIS_PC, TTSError, download_sample, parallel_limit, synthesize, warm
 
 MAX_SPOKEN = 220  # 太長的回覆念出來會很久，只念前面
 TOO_LONG = "後面有點長，我整理在聊天頁裡了。"
@@ -142,6 +144,7 @@ class SpeechPlayer(QThread):
     self._line = None
     self._closing = False
     self._cache = OrderedDict()
+    self._japanese = OrderedDict()  # 翻好的日文，打招呼這類固定台詞不用每次重翻
     self.busy = False
 
   def begin(self, voice: dict, fallback: bool = True) -> Line:
@@ -150,10 +153,16 @@ class SpeechPlayer(QThread):
     custom = voice.get("custom")
     workers = parallel_limit(custom["service"]) if custom else 2
     line = Line(lambda text: self._make(text, voice, fallback), workers)
-    if custom and custom["service"]["kind"] in SAMPLED:
+    if custom and custom["service"]["kind"] in ON_THIS_PC:
       line.notify = fallback
-      warm(custom["service"], custom["sample"])
+      warm(custom["service"], custom.get("sample"), custom.get("voice", ""))
     return self._start(line, voice["volume"])
+
+  def prepare(self, voice: dict) -> None:
+    """主人開始打字時先把本機配音準備好。"""
+    custom = voice.get("custom")
+    if voice["enabled"] and custom and custom["service"]["kind"] in ON_THIS_PC:
+      warm(custom["service"], custom.get("sample"), custom.get("voice", ""))
 
   def say(self, text: str, voice: dict, fallback: bool = True) -> None:
     if speakable(text):
@@ -234,10 +243,29 @@ class SpeechPlayer(QThread):
       self._play(clip.audio, line, clip.tone)
       resume_at = time.monotonic() + (delivery(clip.item)[2] - TAIL_MS - LEAD_MS) / 1000
 
+  def _to_japanese(self, text: str, translate) -> str:
+    with self._lock:
+      if text in self._japanese:
+        return self._japanese[text]
+    found = japanese_line(translate(text))
+    if not found:
+      raise LLMError("AI 沒有翻成日文")
+    with self._lock:
+      self._japanese[text] = found
+      if len(self._japanese) > CACHED_LINES:
+        self._japanese.popitem(last=False)
+    return found
+
   def _make(self, text: str, voice: dict, fallback: bool):
     """回傳 (聲音, 警告, 少女感)，在背景執行緒執行。"""
     warning = ""
     custom = voice.get("custom")
+    japanese = False
+    if voice.get("translate"):
+      try:
+        text, japanese = self._to_japanese(text, voice["translate"]), True
+      except LLMError as e:
+        warning = f"這句翻不成日文，先用中文念（{e}）"
     faster, higher, _ = delivery(text)
     rate, pitch = voice["rate"] + faster, voice["pitch"] + higher
     if custom:
@@ -251,21 +279,26 @@ class SpeechPlayer(QThread):
         audio = synthesize(service, custom["voice"], text, rate, custom.get("sample"))
       except TTSError as e:
         # 選擇在自己電腦上配音的人，不能沒說一聲就把文字傳給微軟
-        if not fallback or service["kind"] in SAMPLED:
+        if not fallback or service["kind"] in ON_THIS_PC:
           raise
         voice["custom"] = None  # 這段話剩下的句子直接用內建聲音，不再等一次失敗
-        warning = f"{e}。先用內建聲音代替"
+        warning = "；".join(filter(None, (warning, f"{e}。先用內建聲音代替")))
       else:
         with self._lock:
           self._cache[key] = audio
           if len(self._cache) > CACHED_LINES:
             self._cache.popitem(last=False)
         return audio, "", 0
+    role, tone = voice["role"], voice["tone"]
+    if japanese:  # 中文聲音念日文會很奇怪
+      role = voice.get("ja_role") or "ja-JP-NanamiNeural"
+      tuning = JA_TUNING.get(role, {"pitch": 0, "rate": 0, "tone": 0})
+      rate, pitch, tone = tuning["rate"] + faster, tuning["pitch"] + higher, tuning["tone"]
     stream = edge_tts.Communicate(
-        text, voice["role"], pitch=f"{pitch:+d}Hz", rate=f"{rate:+d}%"
+        text, role, pitch=f"{pitch:+d}Hz", rate=f"{rate:+d}%"
     ).stream_sync()
     audio = b"".join(chunk["data"] for chunk in stream if chunk["type"] == "audio")
-    return audio, warning, voice["tone"]
+    return audio, warning, tone
 
   def _play(self, audio: bytes, line: Line, tone: int) -> None:
     if not pygame.mixer.get_init():

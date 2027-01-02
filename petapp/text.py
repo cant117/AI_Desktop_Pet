@@ -52,6 +52,27 @@ def to_traditional(text: str) -> str:
   return text.translate(str.maketrans(chars, output[:size])) if size == len(chars) else text
 
 
+_STRAY_KANA = re.compile(r"(?<=[\u4e00-\u9fff])[がはをにのでもとへや](?=[\u4e00-\u9fff])")
+
+
+def drop_stray_kana(text: str) -> str:
+  """小模型講中文時偶爾混進日文助詞，例如「主人が想吃什麼」。整段是日文（主人要求的）就不動。"""
+  kana = re.findall(r"[\u3040-\u30ff]", text)
+  if not kana or len(kana) > 3 or len(re.findall(r"[\u4e00-\u9fff]", text)) < 6:
+    return text
+  if re.search(r"日文|日語|日本語|假名|助詞|念作|讀作", text):  # 在教日文，假名是故意寫的
+    return text
+  return _STRAY_KANA.sub("", text)
+
+
+def japanese_line(raw: str) -> str:
+  """從翻譯結果取出要念的日文。沒有假名就是沒翻成功。"""
+  text = _THINK.sub("", raw)
+  line = next((x for x in text.splitlines() if re.search(r"[\u3040-\u30ff]", x)), "")
+  line = re.sub(r"（.*?）|\(.*?\)", "", line)
+  return line.strip().strip("「」『』\"'“”").strip()
+
+
 def clean_reply(raw: str, streaming: bool = False, name: str = ""):
   """回傳 (顯示文字, 情緒代碼)。串流中會先藏起還沒收完的標記。"""
   text = re.sub(r"\\([\[\]])", r"\1", _THINK.sub("", raw))  # 有時會寫成 \[開心\]
@@ -68,7 +89,7 @@ def clean_reply(raw: str, streaming: bool = False, name: str = ""):
   text = _WHOLE_QUOTE.sub(r"\1\2", text.strip())
   if streaming:
     text = _OPEN_QUOTE.sub(r"\1", text)
-  return to_traditional(text.strip()), MOODS[tags[-1]] if tags else ""
+  return to_traditional(drop_stray_kana(text.strip())), MOODS[tags[-1]] if tags else ""
 
 
 def with_mood(text: str, mood: str) -> str:

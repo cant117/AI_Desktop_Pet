@@ -27,6 +27,11 @@ OLLAMA_PORT = 11434
 OLLAMA_CONTEXTS = (8192, 16384, 32768)  # 挑裝得下的最小值，越大越吃顯示卡記憶體
 OLLAMA_KEEP_ALIVE = "15m"  # 聊天中間停一下，不用重新載入模型
 RECALL_TIMEOUT = 4
+JAPANESE = (
+    "把使用者給的一句台詞翻成自然、口語的日文，保留說話者的語氣。「主人」翻成「ご主人様」。"
+    "原文有「喵」的地方才加「にゃ」，沒有就不要加。人名照中文發音寫成片假名，例如「曉妤」寫成「シャオユー」，"
+    "不要換成別的名字。只輸出日文，不要加引號、說明、括號或羅馬拼音。"
+)
 
 # 記住各模型不接受的參數，之後就不必每次都先失敗一次
 _quirks: dict = {}
@@ -174,6 +179,14 @@ class LLMClient:
         "只輸出最有關的編號，最多 3 個，用逗號分隔。完全沒有相關的就輸出 0。"
     )
     return self._short_request(system, f"日記清單：\n{listing}\n\n問題：{query}\n有關的編號：", 16)
+
+  def to_japanese(self, text: str, name: str = "") -> str:
+    """把一句台詞翻成日文，給日文語音用。主回覆還在寫的時候也會呼叫，所以用一般的等待時間。"""
+    self._check_ready()
+    # 只說「說話的人叫曉妤」的話，模型會在沒提到名字的句子前面加上「シャオユー、」
+    system = JAPANESE + (f"說話的人叫「{name}」，原文有這個名字才翻出來，沒有就不要加。" if name else "")
+    wire = [{"role": "user", "content": text[:200]}]
+    return self._request(self._build_payload(system, wire, 160, 0.3, None, False), None)["text"]
 
   def _short_request(self, system: str, text: str, limit: int) -> str:
     self._check_ready()

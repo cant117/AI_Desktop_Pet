@@ -95,10 +95,13 @@ def is_builtin(profile) -> bool:
   return bool(profile) and profile.get("provider") == PROVIDER
 
 
+def memory_gb() -> float:
+  return psutil.virtual_memory().total / 2**30
+
+
 def recommended() -> str:
   """電腦記憶體不大時，改推薦比較省的模型。"""
-  total = psutil.virtual_memory().total / 2**30
-  return "qwen3.5-4b" if total > 12 else "gemma-4-e2b"
+  return "qwen3.5-4b" if memory_gb() > 12 else "gemma-4-e2b"
 
 
 def download_requested() -> bool:
